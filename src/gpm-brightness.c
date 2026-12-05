@@ -367,6 +367,21 @@ gpm_brightness_ddc_stop (GpmBrightness *brightness)
 
 /* Start the DDC/CI worker.  Used both when RandR reports no backlight property
  * at all and when the user forced the DDC backend. */
+/* Idle that spawns the DDC worker once the main loop is running - see the
+ * comment in gpm_brightness_start_ddc() for why this cannot be done inline. */
+static gboolean
+ddc_start_worker_idle_cb (gpointer data)
+{
+	GpmBrightness *brightness = GPM_BRIGHTNESS (data);
+
+	brightness->priv->ddc_thread =
+		g_thread_new ("ddc-brightness",
+			      gpm_brightness_ddc_worker, brightness);
+
+	g_object_unref (brightness);
+	return G_SOURCE_REMOVE;
+}
+
 static gboolean
 gpm_brightness_start_ddc (GpmBrightness *brightness)
 {
@@ -388,9 +403,21 @@ gpm_brightness_start_ddc (GpmBrightness *brightness)
 
 	g_mutex_init (&brightness->priv->ddc_lock);
 	g_cond_init (&brightness->priv->ddc_cond);
-	brightness->priv->ddc_thread =
-		g_thread_new ("ddc-brightness",
-			      gpm_brightness_ddc_worker, brightness);
+
+	/* Start the worker from an idle, not here.
+	 *
+	 * libddcutil spawns its own "sleep_watch_thr" as soon as ddca_init() runs,
+	 * and that thread takes the shared libdbus connection to watch logind's
+	 * PrepareForSleep.  mate-power-manager requests org.freedesktop.Policy.Power
+	 * on the same bus right after creating the manager - a blocking
+	 * send_with_reply_and_block - and the two calls collide inside libdbus:
+	 * measured with gdb, the main thread sat in dbus_bus_request_name while
+	 * sleep_watch_thr sat in the same library for 25 s at a time, and for that
+	 * whole window the daemon answered no D-Bus method at all.
+	 *
+	 * An idle runs only once the main loop is up, i.e. after startup has
+	 * finished, so the collision cannot happen. */
+	g_idle_add (ddc_start_worker_idle_cb, g_object_ref (brightness));
 	return TRUE;
 }
 #endif
