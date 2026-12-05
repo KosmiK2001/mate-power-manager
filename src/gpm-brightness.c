@@ -2217,6 +2217,27 @@ gpm_brightness_backend_changed (GSettings *settings, const gchar *key,
 	gpm_brightness_set (brightness, 100, NULL);
 }
 
+/* The idle and the delay exist for the same reason: ddca_init() starts
+ * libddcutil's "sleep_watch_thr", which takes the shared libdbus system
+ * connection to watch logind.  mate-power-manager requests
+ * org.freedesktop.Policy.Power on that bus with a blocking
+ * send_with_reply_and_block right after creating the manager, so running
+ * ddca_init() during startup parks the main thread in dbus_bus_request_name
+ * until the 25 s timeout - measured with gdb, both threads inside libdbus, and
+ * the daemon answering no D-Bus method for the whole window.  After the main
+ * loop is up there is nothing left to collide with. */
+static gboolean
+ddc_warmup_idle_cb (gpointer data)
+{
+	GThread *warm;
+
+	(void) data;
+
+	warm = g_thread_new ("ddc-warmup", gpm_brightness_ddc_warmup, NULL);
+	g_thread_unref (warm);
+	return G_SOURCE_REMOVE;
+}
+
 static void
 gpm_brightness_init (GpmBrightness *brightness)
 {
@@ -2246,11 +2267,7 @@ gpm_brightness_init (GpmBrightness *brightness)
 	 * kernel session pays nothing for this by never starting the scan. */
 	if (g_strcmp0 (brightness->priv->backend, "ddc") == 0 ||
 	    g_strcmp0 (brightness->priv->backend, "auto") == 0)
-		{
-			GThread *warm = g_thread_new ("ddc-warmup",
-						      gpm_brightness_ddc_warmup, NULL);
-			g_thread_unref (warm);
-		}
+		g_timeout_add (1500, ddc_warmup_idle_cb, NULL);
 #endif
 
 	g_signal_connect (brightness->priv->settings,
