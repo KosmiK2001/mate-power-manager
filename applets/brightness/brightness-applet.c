@@ -1525,12 +1525,30 @@ gpm_brightness_applet_poll_cb (GpmBrightnessApplet *applet)
 	GVariant *reply;
 	gboolean has_owner = FALSE;
 
-	/* Nothing to do while the daemon is connected: the name watcher reports
-	 * its disappearance and clears the proxy.  Polling with a real call every
-	 * tick would otherwise cost a full ramp read in the daemon every 2 s on
-	 * X11 (measured ~30 ms), for nothing. */
-	if (applet->proxy != NULL)
+	/* Nothing to do while the daemon is connected and has answered: the name
+	 * watcher reports its disappearance and clears the proxy.  Polling with a
+	 * real call every tick would otherwise cost a full ramp read in the daemon
+	 * every 2 s on X11 (measured ~30 ms), for nothing.
+	 *
+	 * "and has answered" is the load-bearing half.  The first read is bounded
+	 * to 3 s, and the daemon can spend longer than that inside its DDC open at
+	 * startup (measured: ~25 s while libddcutil probes the buses).  That read
+	 * fails, the proxy stays valid, and without a retry the tray keeps the
+	 * "disabled" icon for the whole session - the level is only picked up again
+	 * when the user happens to touch the slider.  So keep retrying, slowly,
+	 * until the daemon answers once. */
+	if (applet->proxy != NULL) {
+		if (applet->call_worked)
+			return TRUE;
+
+		if (g_get_monotonic_time () - applet->last_activation <
+		    5 * G_USEC_PER_SEC)
+			return TRUE;
+
+		applet->last_activation = g_get_monotonic_time ();
+		gpm_applet_get_brightness_async (applet);
 		return TRUE;
+	}
 
 	if (applet->poll_busy)
 		return TRUE;
