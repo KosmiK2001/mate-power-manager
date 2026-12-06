@@ -113,6 +113,8 @@ struct GpmBrightnessPrivate
 	DDCA_Display_Handle	 ddc_handle;
 	guint			 ddc_max;	/* VCP 0x10 maximum, read once */
 	GThread			*ddc_thread;	/* owns the bus; never blocks the UI */
+	guint			 ddc_start_idle;/* pending worker spawn, 0 = none */
+	gboolean		 ddc_locks_ready;
 	GMutex			 ddc_lock;
 	GCond			 ddc_cond;
 	gboolean		 ddc_stop;
@@ -345,8 +347,29 @@ static void gpm_brightness_schedule_retry (GpmBrightness *brightness, guint perc
 static void
 gpm_brightness_ddc_stop (GpmBrightness *brightness)
 {
+	/* A spawn can still be queued: cancel it first, or it would start a worker
+	 * behind the back of whoever stopped us.  Two workers means two holders of
+	 * the i2c bus - the second fails flock(), the first one nobody tracks - and
+	 * DDC/CI stays dead until the daemon restarts.  Measured: switching the
+	 * backend quickly in the applet did exactly that. */
+	if (brightness->priv->ddc_start_idle != 0)
+		{
+			g_source_remove (brightness->priv->ddc_start_idle);
+			brightness->priv->ddc_start_idle = 0;
+		}
+
 	if (brightness->priv->ddc_thread == NULL)
-		return;
+		{
+			/* Locks may still be initialised from a start that never got as
+			 * far as spawning; hand them back so the next start is clean. */
+			if (brightness->priv->ddc_locks_ready)
+				{
+					g_mutex_clear (&brightness->priv->ddc_lock);
+					g_cond_clear (&brightness->priv->ddc_cond);
+					brightness->priv->ddc_locks_ready = FALSE;
+				}
+			return;
+		}
 
 	g_mutex_lock (&brightness->priv->ddc_lock);
 	brightness->priv->ddc_stop = TRUE;
@@ -358,6 +381,7 @@ gpm_brightness_ddc_stop (GpmBrightness *brightness)
 
 	g_mutex_clear (&brightness->priv->ddc_lock);
 	g_cond_clear (&brightness->priv->ddc_cond);
+	brightness->priv->ddc_locks_ready = FALSE;
 
 	/* the worker closed the handle on its way out */
 	brightness->priv->ddc_handle = NULL;
@@ -374,9 +398,15 @@ ddc_start_worker_idle_cb (gpointer data)
 {
 	GpmBrightness *brightness = GPM_BRIGHTNESS (data);
 
-	brightness->priv->ddc_thread =
-		g_thread_new ("ddc-brightness",
-			      gpm_brightness_ddc_worker, brightness);
+	brightness->priv->ddc_start_idle = 0;
+
+	/* One worker only.  A second one would open the same i2c bus, lose the
+	 * flock() and leave the first untracked - DDC/CI then stays dead until the
+	 * daemon restarts. */
+	if (brightness->priv->ddc_thread == NULL)
+		brightness->priv->ddc_thread =
+			g_thread_new ("ddc-brightness",
+				      gpm_brightness_ddc_worker, brightness);
 
 	g_object_unref (brightness);
 	return G_SOURCE_REMOVE;
@@ -401,8 +431,12 @@ gpm_brightness_start_ddc (GpmBrightness *brightness)
 		gpm_brightness_gamma_apply (brightness, 1.0);
 	brightness->priv->use_gamma = FALSE;
 
-	g_mutex_init (&brightness->priv->ddc_lock);
-	g_cond_init (&brightness->priv->ddc_cond);
+	if (!brightness->priv->ddc_locks_ready)
+		{
+			g_mutex_init (&brightness->priv->ddc_lock);
+			g_cond_init (&brightness->priv->ddc_cond);
+			brightness->priv->ddc_locks_ready = TRUE;
+		}
 
 	/* Start the worker from an idle, not here.
 	 *
@@ -417,7 +451,8 @@ gpm_brightness_start_ddc (GpmBrightness *brightness)
 	 *
 	 * An idle runs only once the main loop is up, i.e. after startup has
 	 * finished, so the collision cannot happen. */
-	g_idle_add (ddc_start_worker_idle_cb, g_object_ref (brightness));
+	brightness->priv->ddc_start_idle =
+		g_idle_add (ddc_start_worker_idle_cb, g_object_ref (brightness));
 	return TRUE;
 }
 #endif
