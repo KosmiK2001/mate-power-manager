@@ -115,6 +115,7 @@ struct GpmBrightnessPrivate
 	GThread			*ddc_thread;	/* owns the bus; never blocks the UI */
 	guint			 ddc_start_idle;/* pending worker spawn, 0 = none */
 	gboolean		 ddc_locks_ready;
+	guint			 ddc_fail_streak; /* consecutive bus failures, see reopen */
 	GMutex			 ddc_lock;
 	GCond			 ddc_cond;
 	gboolean		 ddc_stop;
@@ -716,6 +717,41 @@ gpm_brightness_ddc_reopen (GpmBrightness *brightness)
 	return gpm_brightness_ddc_open (brightness);
 }
 
+/* Count consecutive failures on the bus and reopen the handle once they stop
+ * looking like noise.
+ *
+ * This is what makes the monitor's own power saving survivable.  When the panel
+ * turns the screen off (or the user does), every later read returns EIO while
+ * the handle stays "open": libddcutil keeps a file descriptor that the kernel
+ * still considers valid, so it never re-probes the display by itself.  Without
+ * a reopen, DDC/CI is dead for the rest of the session and only a daemon restart
+ * brings it back - which is exactly how "ddc stopped working after a while,
+ * gamma still fine" was reported.
+ *
+ * Three failures in a row, not one: this monitor also answers a single random
+ * read with EIO (measured 8/10 success on a bus that is fine). */
+#define GPM_DDC_REOPEN_AFTER 3
+
+static void
+gpm_brightness_ddc_note_failure (GpmBrightness *brightness)
+{
+	if (++brightness->priv->ddc_fail_streak < GPM_DDC_REOPEN_AFTER)
+		return;
+
+	brightness->priv->ddc_fail_streak = 0;
+	g_debug ("DDC/CI: %d failures in a row, reopening the display handle",
+		 GPM_DDC_REOPEN_AFTER);
+
+	if (!gpm_brightness_ddc_reopen (brightness))
+		g_debug ("DDC/CI: reopen did not find the monitor yet");
+}
+
+static void
+gpm_brightness_ddc_note_success (GpmBrightness *brightness)
+{
+	brightness->priv->ddc_fail_streak = 0;
+}
+
 /* libddcutil is slow on first use: ddca_init() reads its configuration and the
  * display scan probes every i2c bus (measured: ~7 s on this machine).  Doing
  * that when the user switches from gamma to ddc made the first slider move feel
@@ -927,9 +963,11 @@ gpm_brightness_ddc_get (GpmBrightness *brightness, guint *percentage)
 			continue;
 
 		*percentage = (cur * 100 + max / 2) / max;
+		gpm_brightness_ddc_note_success (brightness);
 		return TRUE;
 	}
 
+	gpm_brightness_ddc_note_failure (brightness);
 	return FALSE;
 }
 
@@ -1021,10 +1059,28 @@ gpm_brightness_ddc_worker (gpointer data)
 			guint wanted;
 			gboolean known;
 
-			/* Nothing was asked for; only a value we set earlier is
-			 * worth defending. */
-			if (!brightness->priv->cache_trusted)
+			/* Nothing was asked for.  Still read the bus, because this is
+			 * the only place that notices the monitor went away: with no
+			 * value to defend the loop used to skip the read entirely, so
+			 * a stale handle was never detected and DDC/CI stayed dead
+			 * until the daemon restarted.  With cache_trusted FALSE the
+			 * read only refreshes the cache and may reopen the handle. */
+			if (!brightness->priv->cache_trusted) {
+				guint probe = 0;
+
+				g_mutex_unlock (&brightness->priv->ddc_lock);
+				if (gpm_brightness_ddc_get (brightness, &probe)) {
+					g_mutex_lock (&brightness->priv->ddc_lock);
+					brightness->priv->cache_percentage = probe;
+					brightness->priv->cache_trusted = TRUE;
+					g_mutex_unlock (&brightness->priv->ddc_lock);
+					g_debug ("DDC/CI: monitor answered, brightness %u%%",
+						 probe);
+					continue;
+				}
+				g_mutex_lock (&brightness->priv->ddc_lock);
 				continue;
+			}
 
 			wanted = brightness->priv->cache_percentage;
 
@@ -1173,6 +1229,7 @@ gpm_brightness_ddc_set (GpmBrightness *brightness, guint percentage)
 			 * to a second after a successful write, so every good write
 			 * looked lost, the daemon retried and the slider stalled and
 			 * snapped back.  Trust the write; the monitor does apply it. */
+			gpm_brightness_ddc_note_success (brightness);
 			return TRUE;
 		}
 
