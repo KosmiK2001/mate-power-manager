@@ -68,6 +68,11 @@
  * it again when it is not what the user asked for. */
 #define GPM_DDC_REASSERT_SECONDS	15
 #define GPM_DDC_REASSERT_MAX		300
+/* How soon to check a write that follows a long idle.  A handle opened before
+ * the monitor was powered off reports success without reaching it, so the first
+ * write after hours of no traffic is the one worth verifying quickly. */
+#define GPM_DDC_FIRST_WRITE_CHECK	2
+#define GPM_DDC_IDLE_US			(300 * G_USEC_PER_SEC)
 #define GPM_DDC_APPLY_MS	200
 #define GPM_DDC_CONFIRM_TRIES	2
 #define GPM_DDC_SETTLE_MS	250
@@ -116,6 +121,8 @@ struct GpmBrightnessPrivate
 	guint			 ddc_start_idle;/* pending worker spawn, 0 = none */
 	gboolean		 ddc_locks_ready;
 	guint			 ddc_fail_streak; /* consecutive bus failures, see reopen */
+	guint			 ddc_mismatch_streak; /* writes that did not reach the panel */
+	gint64			 ddc_last_write_us; /* monotonic, to spot a long idle */
 	GMutex			 ddc_lock;
 	GCond			 ddc_cond;
 	gboolean		 ddc_stop;
@@ -732,6 +739,10 @@ gpm_brightness_ddc_reopen (GpmBrightness *brightness)
  * read with EIO (measured 8/10 success on a bus that is fine). */
 #define GPM_DDC_REOPEN_AFTER 3
 
+/* A monitor that answers with a different value every round is not losing its
+ * setting - the handle is stale. */
+#define GPM_DDC_MISMATCH_LIMIT 3
+
 static void
 gpm_brightness_ddc_note_failure (GpmBrightness *brightness)
 {
@@ -1091,6 +1102,7 @@ gpm_brightness_ddc_worker (gpointer data)
 
 			if (known && current + 2 >= wanted && current <= wanted + 2) {
 				brightness->priv->ddc_reassert = GPM_DDC_REASSERT_SECONDS;
+				brightness->priv->ddc_mismatch_streak = 0;
 				continue;
 			}
 
@@ -1101,6 +1113,35 @@ gpm_brightness_ddc_worker (gpointer data)
 			if (!known)
 				continue;
 
+			/* The monitor answered, and with a value that is not the one
+			 * just written.  Once is the monitor losing its setting; the
+			 * same mismatch round after round is a stale handle:
+			 * libddcutil keeps the file descriptor and every write reports
+			 * DDCRC_OK without reaching the display, so nothing in the
+			 * write path can notice.  This is exactly what a monitor that
+			 * sat powered off for hours leaves behind, and only a new
+			 * handle clears it.  Without this the loop rewrote the same
+			 * value with a growing delay until the end of the session. */
+			if (++brightness->priv->ddc_mismatch_streak >=
+			    GPM_DDC_MISMATCH_LIMIT) {
+				brightness->priv->ddc_mismatch_streak = 0;
+				g_debug ("DDC/CI: monitor reports %d%% while %u%% was "
+					 "written %d times, reopening the handle",
+					 (gint) current, wanted,
+					 GPM_DDC_MISMATCH_LIMIT);
+
+				/* Reopening scans the bus and can take seconds:
+				 * never hold the lock the D-Bus calls wait on. */
+				g_mutex_unlock (&brightness->priv->ddc_lock);
+				gpm_brightness_ddc_reopen (brightness);
+				g_mutex_lock (&brightness->priv->ddc_lock);
+
+				/* The new handle deserves a prompt retry rather
+				 * than the backoff accumulated by the bad one. */
+				brightness->priv->ddc_reassert =
+					GPM_DDC_REASSERT_SECONDS;
+			}
+
 			/* The monitor reports something else: it was reset, switched
 			 * away and back, or lost the value.  Back off up to five
 			 * minutes while the mismatch repeats. */
@@ -1108,7 +1149,10 @@ gpm_brightness_ddc_worker (gpointer data)
 				 wanted, (gint) current,
 				 MIN (brightness->priv->ddc_reassert * 2, GPM_DDC_REASSERT_MAX));
 			brightness->priv->ddc_reassert =
-				MIN (brightness->priv->ddc_reassert * 2, GPM_DDC_REASSERT_MAX);
+				brightness->priv->ddc_mismatch_streak > 0
+				? GPM_DDC_FIRST_WRITE_CHECK
+				: MIN (brightness->priv->ddc_reassert * 2,
+				       GPM_DDC_REASSERT_MAX);
 			brightness->priv->ddc_target = wanted;
 			brightness->priv->ddc_has_work = TRUE;
 		}
@@ -1124,8 +1168,23 @@ gpm_brightness_ddc_worker (gpointer data)
 
 		/* coalesce: a newer value arrived while we were writing */
 		if (ok && !brightness->priv->ddc_has_work) {
+			gint64 now = g_get_monotonic_time ();
+
 			brightness->priv->cache_percentage = target;
 			brightness->priv->cache_trusted = TRUE;
+
+			/* A write that follows a long idle is the one that can
+			 * land on a stale handle: check it in a couple of
+			 * seconds instead of waiting out the normal re-assert
+			 * interval, so a monitor that was off for hours is
+			 * usable right away rather than after a minute. */
+			if (brightness->priv->ddc_last_write_us == 0 ||
+			    now - brightness->priv->ddc_last_write_us >
+			    GPM_DDC_IDLE_US)
+				brightness->priv->ddc_reassert =
+					GPM_DDC_FIRST_WRITE_CHECK;
+
+			brightness->priv->ddc_last_write_us = now;
 		} else if (!ok && !brightness->priv->ddc_has_work) {
 			/* The write did not reach the monitor: it is probably
 			 * showing another input, asleep, or the handle went
