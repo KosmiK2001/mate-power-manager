@@ -67,12 +67,10 @@
  * panels reset their own brightness.  Re-read the value now and then and write
  * it again when it is not what the user asked for. */
 #define GPM_DDC_REASSERT_SECONDS	15
-#define GPM_DDC_REASSERT_MAX		300
-/* How soon to check a write that follows a long idle.  A handle opened before
- * the monitor was powered off reports success without reaching it, so the first
- * write after hours of no traffic is the one worth verifying quickly. */
+/* How soon to verify a write.  DDCRC_OK from the driver only means the bytes
+ * were handed to it, so every write is read back - and after a delay, because
+ * this driver keeps reporting the previous value for up to a second. */
 #define GPM_DDC_FIRST_WRITE_CHECK	2
-#define GPM_DDC_IDLE_US			(300 * G_USEC_PER_SEC)
 #define GPM_DDC_APPLY_MS	200
 #define GPM_DDC_CONFIRM_TRIES	2
 #define GPM_DDC_SETTLE_MS	250
@@ -735,13 +733,13 @@ gpm_brightness_ddc_reopen (GpmBrightness *brightness)
  * brings it back - which is exactly how "ddc stopped working after a while,
  * gamma still fine" was reported.
  *
- * Three failures in a row, not one: this monitor also answers a single random
- * read with EIO (measured 8/10 success on a bus that is fine). */
-#define GPM_DDC_REOPEN_AFTER 3
-
-/* A monitor that answers with a different value every round is not losing its
- * setting - the handle is stale. */
-#define GPM_DDC_MISMATCH_LIMIT 3
+/* Three failures in a row, not one: this monitor also answers a single random
+ * read with EIO (measured 8/10 success on a bus that is fine, and 4/12 in a bad
+ * burst).  Eight, not three: a read failure does not mean the handle is bad -
+ * measured, reopening the display does not make the reads succeed again - so
+ * the only thing a low threshold buys is a bus close/open every few seconds.
+ * Eight rounds is still under twenty seconds of a monitor that is really gone. */
+#define GPM_DDC_REOPEN_AFTER 8
 
 static void
 gpm_brightness_ddc_note_failure (GpmBrightness *brightness)
@@ -1114,45 +1112,43 @@ gpm_brightness_ddc_worker (gpointer data)
 				continue;
 
 			/* The monitor answered, and with a value that is not the one
-			 * just written.  Once is the monitor losing its setting; the
-			 * same mismatch round after round is a stale handle:
-			 * libddcutil keeps the file descriptor and every write reports
-			 * DDCRC_OK without reaching the display, so nothing in the
-			 * write path can notice.  This is exactly what a monitor that
-			 * sat powered off for hours leaves behind, and only a new
-			 * handle clears it.  Without this the loop rewrote the same
-			 * value with a growing delay until the end of the session. */
-			if (++brightness->priv->ddc_mismatch_streak >=
-			    GPM_DDC_MISMATCH_LIMIT) {
-				brightness->priv->ddc_mismatch_streak = 0;
+			 * just written.  The read above only happens after the
+			 * settle delay, so this is not the driver reporting the
+			 * previous value: the write really did not land, while
+			 * libddcutil returned DDCRC_OK for it.  A new handle is the
+			 * only thing that fixes that, so reopen right away instead
+			 * of waiting for the mismatch to repeat - measured, three
+			 * rounds of backoff left a working monitor looking dead for
+			 * half a minute. */
+			brightness->priv->ddc_mismatch_streak++;
+
+			if (brightness->priv->ddc_mismatch_streak == 1 ||
+			    brightness->priv->ddc_mismatch_streak % 3 == 0) {
 				g_debug ("DDC/CI: monitor reports %d%% while %u%% was "
-					 "written %d times, reopening the handle",
+					 "written, reopening the handle (round %u)",
 					 (gint) current, wanted,
-					 GPM_DDC_MISMATCH_LIMIT);
+					 brightness->priv->ddc_mismatch_streak);
 
 				/* Reopening scans the bus and can take seconds:
 				 * never hold the lock the D-Bus calls wait on. */
 				g_mutex_unlock (&brightness->priv->ddc_lock);
 				gpm_brightness_ddc_reopen (brightness);
 				g_mutex_lock (&brightness->priv->ddc_lock);
-
-				/* The new handle deserves a prompt retry rather
-				 * than the backoff accumulated by the bad one. */
-				brightness->priv->ddc_reassert =
-					GPM_DDC_REASSERT_SECONDS;
 			}
 
-			/* The monitor reports something else: it was reset, switched
-			 * away and back, or lost the value.  Back off up to five
-			 * minutes while the mismatch repeats. */
-			g_debug ("re-asserting brightness %u%% (monitor reports %d, next check in %u s)",
-				 wanted, (gint) current,
-				 MIN (brightness->priv->ddc_reassert * 2, GPM_DDC_REASSERT_MAX));
+			/* Retry soon while the value has not landed.  Growing the
+			 * delay here is what made a monitor that works look
+			 * broken: the user moves the slider, nothing happens, and
+			 * the retry that would have fixed it is half a minute
+			 * away.  Only back off once the mismatch has survived
+			 * fifteen rounds - then the monitor is not accepting the
+			 * value at all and a transaction every two seconds is
+			 * wasted. */
 			brightness->priv->ddc_reassert =
-				brightness->priv->ddc_mismatch_streak > 0
+				brightness->priv->ddc_mismatch_streak <= 15
 				? GPM_DDC_FIRST_WRITE_CHECK
-				: MIN (brightness->priv->ddc_reassert * 2,
-				       GPM_DDC_REASSERT_MAX);
+				: GPM_DDC_REASSERT_SECONDS;
+
 			brightness->priv->ddc_target = wanted;
 			brightness->priv->ddc_has_work = TRUE;
 		}
@@ -1168,23 +1164,19 @@ gpm_brightness_ddc_worker (gpointer data)
 
 		/* coalesce: a newer value arrived while we were writing */
 		if (ok && !brightness->priv->ddc_has_work) {
-			gint64 now = g_get_monotonic_time ();
-
 			brightness->priv->cache_percentage = target;
 			brightness->priv->cache_trusted = TRUE;
 
-			/* A write that follows a long idle is the one that can
-			 * land on a stale handle: check it in a couple of
-			 * seconds instead of waiting out the normal re-assert
-			 * interval, so a monitor that was off for hours is
-			 * usable right away rather than after a minute. */
-			if (brightness->priv->ddc_last_write_us == 0 ||
-			    now - brightness->priv->ddc_last_write_us >
-			    GPM_DDC_IDLE_US)
-				brightness->priv->ddc_reassert =
-					GPM_DDC_FIRST_WRITE_CHECK;
-
-			brightness->priv->ddc_last_write_us = now;
+			/* Verify every write, soon.  DDCRC_OK only means the
+			 * bytes were handed to the driver - measured, a write
+			 * that reports OK can leave the monitor untouched - so
+			 * the value is not trusted until it has been read back,
+			 * and the read is scheduled after the driver's own
+			 * one-second staleness window.  Waiting out the periodic
+			 * interval instead is what made a moved slider do
+			 * nothing for half a minute. */
+			brightness->priv->ddc_reassert = GPM_DDC_FIRST_WRITE_CHECK;
+			brightness->priv->ddc_last_write_us = g_get_monotonic_time ();
 		} else if (!ok && !brightness->priv->ddc_has_work) {
 			/* The write did not reach the monitor: it is probably
 			 * showing another input, asleep, or the handle went
