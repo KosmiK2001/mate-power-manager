@@ -121,6 +121,9 @@ struct GpmBrightnessPrivate
 	guint			 ddc_fail_streak; /* consecutive bus failures, see reopen */
 	guint			 ddc_mismatch_streak; /* writes that did not reach the panel */
 	guint			 ddc_read_fail_streak; /* unreadable rounds, see the loop */
+	guint			 ddc_unreadable;  /* consecutive rounds with no value */
+	guint			 ddc_readable;    /* consecutive rounds that answered */
+	gboolean		 ddc_reachable;   /* what D-Bus tells the applet */
 	gint64			 ddc_last_write_us; /* monotonic, to spot a long idle */
 	GMutex			 ddc_lock;
 	GCond			 ddc_cond;
@@ -149,6 +152,11 @@ struct GpmBrightnessPrivate
 enum {
 	BRIGHTNESS_CHANGED,
 	LAST_SIGNAL
+};
+
+enum {
+	PROP_0,
+	PROP_MONITOR_REACHABLE
 };
 
 #ifdef HAVE_X11
@@ -429,6 +437,9 @@ gpm_brightness_start_ddc (GpmBrightness *brightness)
 
 	brightness->priv->use_ddc = TRUE;
 	brightness->priv->ddc_reassert = GPM_DDC_REASSERT_SECONDS;
+	/* Nothing is known about the monitor until a read answers, but the applet
+	 * must not open on "unavailable" while the first round is still running. */
+	brightness->priv->ddc_reachable = TRUE;
 	/* A previous run may have left the screen dimmed through the gamma ramp;
 	 * DDC/CI drives the backlight, so hand the picture back at full range.
 	 * This matters on Wayland too: the wlr-gamma-control LUT survives until
@@ -742,6 +753,24 @@ gpm_brightness_ddc_reopen (GpmBrightness *brightness)
  * Eight rounds is still under twenty seconds of a monitor that is really gone. */
 #define GPM_DDC_REOPEN_AFTER 8
 
+/* Telling "the monitor is switched off" from "the bus just dropped this
+ * read" cannot be done with one transaction: this monitor fails 8 reads out of
+ * 12 in a bad spell while working.  There is also no event to wait for - the
+ * panel is turned off at its own front panel, so DRM status stays "connected"
+ * and no DPMS transition reaches us.  So the state is inferred from the run of
+ * unreadable rounds, with a fast window first (a monitor that is merely asleep
+ * must come back quickly) and a slow one afterwards (a monitor that is really
+ * gone must not be hit ~2100 times an hour).
+ *
+ * Suspect is announced after two unreadable rounds - roughly five seconds -
+ * but nothing is changed yet, because two failures are common on a healthy
+ * bus.  Unreachable is announced after ten rounds, about twenty seconds at the
+ * fast interval.  Coming back takes two consecutive answers: one lucky read
+ * after a burst is not proof that the panel is awake. */
+#define GPM_DDC_SUSPECT_ROUNDS		2
+#define GPM_DDC_UNREACHABLE_ROUNDS	10
+#define GPM_DDC_RECOVER_ROUNDS		2
+
 static void
 gpm_brightness_ddc_note_failure (GpmBrightness *brightness)
 {
@@ -760,6 +789,81 @@ static void
 gpm_brightness_ddc_note_success (GpmBrightness *brightness)
 {
 	brightness->priv->ddc_fail_streak = 0;
+}
+
+/* Runs on the main loop: the worker thread must never touch the GObject's
+ * property from underneath the D-Bus dispatch. */
+static gboolean
+gpm_brightness_ddc_reachability_cb (gpointer data)
+{
+	GpmBrightness *brightness = GPM_BRIGHTNESS (data);
+
+	g_object_notify (G_OBJECT (brightness), "monitor-reachable");
+	g_object_unref (brightness);
+	return G_SOURCE_REMOVE;
+}
+
+/* Called from the worker with ddc_lock held.  Only flips the advertised state;
+ * the handle itself is left alone, because reaching this point means the read
+ * answered, and a handle that answers is not the stale one. */
+static void
+gpm_brightness_ddc_set_reachable (GpmBrightness *brightness,
+				  gboolean       reachable,
+				  const gchar   *why)
+{
+	if (brightness->priv->ddc_reachable == reachable)
+		return;
+
+	brightness->priv->ddc_reachable = reachable;
+
+	if (reachable)
+		g_debug ("DDC/CI: the monitor answers again (%s)", why);
+	else
+		g_debug ("DDC/CI: the monitor stopped answering (%s)", why);
+
+	g_idle_add (gpm_brightness_ddc_reachability_cb,
+		    g_object_ref (brightness));
+}
+
+/* One round that could not read the value.  Returns the interval to wait
+ * before the next one: fast while the monitor may just be asleep, slow once it
+ * is known to be gone. */
+static guint
+gpm_brightness_ddc_note_unreadable (GpmBrightness *brightness)
+{
+	guint rounds = ++brightness->priv->ddc_unreadable;
+
+	brightness->priv->ddc_readable = 0;
+
+	if (rounds == GPM_DDC_SUSPECT_ROUNDS)
+		g_debug ("DDC/CI: %u unreadable rounds, watching the monitor",
+			 rounds);
+
+	if (rounds >= GPM_DDC_UNREACHABLE_ROUNDS) {
+		gpm_brightness_ddc_set_reachable (brightness, FALSE,
+						  "no readable value");
+		return GPM_DDC_REASSERT_SECONDS;
+	}
+
+	return GPM_DDC_FIRST_WRITE_CHECK;
+}
+
+/* One round that did read the value.  Two in a row are needed before the
+ * monitor is called reachable again, so a single lucky read inside a burst
+ * does not make the applet claim the panel is back. */
+static void
+gpm_brightness_ddc_note_readable (GpmBrightness *brightness)
+{
+	brightness->priv->ddc_unreadable = 0;
+
+	if (brightness->priv->ddc_reachable)
+		return;
+
+	if (++brightness->priv->ddc_readable < GPM_DDC_RECOVER_ROUNDS)
+		return;
+
+	gpm_brightness_ddc_set_reachable (brightness, TRUE,
+					  "value read back");
 }
 
 /* libddcutil is slow on first use: ddca_init() reads its configuration and the
@@ -1083,12 +1187,15 @@ gpm_brightness_ddc_worker (gpointer data)
 					g_mutex_lock (&brightness->priv->ddc_lock);
 					brightness->priv->cache_percentage = probe;
 					brightness->priv->cache_trusted = TRUE;
+					gpm_brightness_ddc_note_readable (brightness);
 					g_mutex_unlock (&brightness->priv->ddc_lock);
 					g_debug ("DDC/CI: monitor answered, brightness %u%%",
 						 probe);
 					continue;
 				}
 				g_mutex_lock (&brightness->priv->ddc_lock);
+				brightness->priv->ddc_reassert =
+					gpm_brightness_ddc_note_unreadable (brightness);
 				continue;
 			}
 
@@ -1098,6 +1205,9 @@ gpm_brightness_ddc_worker (gpointer data)
 			g_mutex_unlock (&brightness->priv->ddc_lock);
 			known = gpm_brightness_ddc_get (brightness, &current);
 			g_mutex_lock (&brightness->priv->ddc_lock);
+
+			if (known)
+				gpm_brightness_ddc_note_readable (brightness);
 
 			if (known && current + 2 >= wanted && current <= wanted + 2) {
 				brightness->priv->ddc_reassert = GPM_DDC_REASSERT_SECONDS;
@@ -1118,6 +1228,15 @@ gpm_brightness_ddc_worker (gpointer data)
 			 * every failure would hammer the monitor while it is
 			 * already unwell. */
 			if (!known) {
+				/* Back off while the monitor is gone: two
+				 * seconds while it may just be asleep, the
+				 * periodic interval once ten rounds in a row
+				 * failed.  Without this the worker hammered a
+				 * switched-off panel every 1.7 s forever
+				 * (measured: ~2100 transactions an hour). */
+				brightness->priv->ddc_reassert =
+					gpm_brightness_ddc_note_unreadable (brightness);
+
 				if (++brightness->priv->ddc_read_fail_streak >= 3) {
 					brightness->priv->ddc_read_fail_streak = 0;
 					g_debug ("DDC/CI: cannot read the value, "
@@ -2235,8 +2354,36 @@ gpm_brightness_has_hw (GpmBrightness *brightness)
 }
 
 /**
- * gpm_brightness_finalize:
+ * gpm_brightness_get_property:
  **/
+static void
+gpm_brightness_get_property (GObject    *object,
+			     guint       prop_id,
+			     GValue     *value,
+			     GParamSpec *pspec)
+{
+	GpmBrightness *brightness = GPM_BRIGHTNESS (object);
+
+	switch (prop_id) {
+	case PROP_MONITOR_REACHABLE:
+		/* Read without ddc_lock: the worker only ever writes a word here,
+		 * and taking the lock from the D-Bus path would block the whole
+		 * call for the length of a bus transaction. */
+		g_value_set_boolean (value, brightness->priv->ddc_reachable);
+		break;
+	default:
+		G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+		break;
+	}
+}
+
+gboolean
+gpm_brightness_get_monitor_reachable (GpmBrightness *brightness)
+{
+	g_return_val_if_fail (GPM_IS_BRIGHTNESS (brightness), TRUE);
+	return brightness->priv->ddc_reachable;
+}
+
 static void
 gpm_brightness_finalize (GObject *object)
 {
@@ -2272,6 +2419,14 @@ gpm_brightness_class_init (GpmBrightnessClass *klass)
 {
 	GObjectClass *object_class = G_OBJECT_CLASS (klass);
 	object_class->finalize = gpm_brightness_finalize;
+	object_class->get_property = gpm_brightness_get_property;
+
+	g_object_class_install_property (object_class, PROP_MONITOR_REACHABLE,
+		g_param_spec_boolean ("monitor-reachable",
+				      "Monitor reachable",
+				      "Whether the monitor still answers DDC/CI",
+				      TRUE,
+				      G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
 
 	signals [BRIGHTNESS_CHANGED] =
 		g_signal_new ("brightness-changed",

@@ -65,6 +65,11 @@ gboolean	 gpm_brightness_set		(GpmBrightness		*brightness,
 						 guint			 percentage,
 						 gboolean		*hw_changed);
 
+/* FALSE once the monitor has stopped answering DDC/CI for long enough that the
+ * cached percentage can no longer be trusted (a panel switched off at its own
+ * front panel looks exactly like this). */
+gboolean	 gpm_brightness_get_monitor_reachable (GpmBrightness	*brightness);
+
 G_END_DECLS
 
 #endif /* __GPM_BRIGHTNESS_H */

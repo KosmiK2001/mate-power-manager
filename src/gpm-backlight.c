@@ -77,6 +77,11 @@ enum {
 	LAST_SIGNAL
 };
 
+enum {
+	BACKLIGHT_PROP_0,
+	BACKLIGHT_PROP_MONITOR_REACHABLE
+};
+
 static guint signals [LAST_SIGNAL] = { 0 };
 
 G_DEFINE_TYPE_WITH_PRIVATE (GpmBacklight, gpm_backlight, G_TYPE_OBJECT)
@@ -671,6 +676,40 @@ brightness_changed_cb (GpmBrightness *brightness, guint percentage, GpmBacklight
 }
 
 /**
+ * monitor_reachable_notify_cb:
+ *
+ * Forwards the state the DDC worker tracks on GpmBrightness to this object,
+ * which is the one registered on D-Bus, so a client watching
+ * org.mate.PowerManager.Backlight sees PropertiesChanged.
+ **/
+static void
+monitor_reachable_notify_cb (GpmBrightness *brightness,
+			     GParamSpec    *pspec,
+			     GpmBacklight  *backlight)
+{
+	g_object_notify (G_OBJECT (backlight), "monitor_reachable");
+}
+
+static void
+gpm_backlight_get_property (GObject    *object,
+			    guint       prop_id,
+			    GValue     *value,
+			    GParamSpec *pspec)
+{
+	GpmBacklight *backlight = GPM_BACKLIGHT (object);
+
+	switch (prop_id) {
+	case BACKLIGHT_PROP_MONITOR_REACHABLE:
+		g_value_set_boolean (value,
+			gpm_brightness_get_monitor_reachable (backlight->priv->brightness));
+		break;
+	default:
+		G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+		break;
+	}
+}
+
+/**
  * control_resume_cb:
  * @control: The control class instance
  * @power: This power class instance
@@ -726,6 +765,18 @@ gpm_backlight_class_init (GpmBacklightClass *klass)
 {
 	GObjectClass *object_class = G_OBJECT_CLASS (klass);
 	object_class->finalize	   = gpm_backlight_finalize;
+	object_class->get_property = gpm_backlight_get_property;
+
+	/* Exported on D-Bus as org.mate.PowerManager.Backlight.MonitorReachable:
+	 * the applet has no other way to learn that the panel stopped answering,
+	 * and without it the slider shows a cached value that is not real. */
+	g_object_class_install_property (object_class,
+		BACKLIGHT_PROP_MONITOR_REACHABLE,
+		g_param_spec_boolean ("monitor_reachable",
+				      "MonitorReachable",
+				      "Whether the monitor still answers DDC/CI",
+				      TRUE,
+				      G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
 
 	signals [BRIGHTNESS_CHANGED] =
 		g_signal_new ("brightness-changed",
@@ -757,6 +808,9 @@ gpm_backlight_init (GpmBacklight *backlight)
 	backlight->priv->brightness = gpm_brightness_new ();
 	g_signal_connect (backlight->priv->brightness, "brightness-changed",
 			  G_CALLBACK (brightness_changed_cb), backlight);
+	g_signal_connect (backlight->priv->brightness,
+			  "notify::monitor-reachable",
+			  G_CALLBACK (monitor_reachable_notify_cb), backlight);
 
 	/* we use up_client for the ac-adapter-changed signal */
 	backlight->priv->client = up_client_new ();
