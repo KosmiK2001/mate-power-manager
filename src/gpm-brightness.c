@@ -122,7 +122,6 @@ struct GpmBrightnessPrivate
 	guint			 ddc_mismatch_streak; /* writes that did not reach the panel */
 	guint			 ddc_read_fail_streak; /* unreadable rounds, see the loop */
 	guint			 ddc_unreadable;  /* consecutive rounds with no value */
-	guint			 ddc_readable;    /* consecutive rounds that answered */
 	gboolean		 ddc_reachable;   /* what D-Bus tells the applet */
 	gint64			 ddc_last_write_us; /* monotonic, to spot a long idle */
 	GMutex			 ddc_lock;
@@ -769,7 +768,6 @@ gpm_brightness_ddc_reopen (GpmBrightness *brightness)
  * after a burst is not proof that the panel is awake. */
 #define GPM_DDC_SUSPECT_ROUNDS		2
 #define GPM_DDC_UNREACHABLE_ROUNDS	10
-#define GPM_DDC_RECOVER_ROUNDS		2
 
 static void
 gpm_brightness_ddc_note_failure (GpmBrightness *brightness)
@@ -833,7 +831,6 @@ gpm_brightness_ddc_note_unreadable (GpmBrightness *brightness)
 {
 	guint rounds = ++brightness->priv->ddc_unreadable;
 
-	brightness->priv->ddc_readable = 0;
 
 	if (rounds == GPM_DDC_SUSPECT_ROUNDS)
 		g_debug ("DDC/CI: %u unreadable rounds, watching the monitor",
@@ -848,22 +845,18 @@ gpm_brightness_ddc_note_unreadable (GpmBrightness *brightness)
 	return GPM_DDC_FIRST_WRITE_CHECK;
 }
 
-/* One round that did read the value.  Two in a row are needed before the
- * monitor is called reachable again, so a single lucky read inside a burst
- * does not make the applet claim the panel is back. */
+/* One round that did read the value.  A single success is proof enough: a
+ * panel that is switched off cannot answer at all, so there is nothing to
+ * confirm.  Requiring two answers in a row was wrong for this monitor - it
+ * fails 4 reads out of 6 in a bad spell, so two consecutive successes almost
+ * never happen and the applet would sit on "unavailable" while the panel is
+ * plainly working. */
 static void
 gpm_brightness_ddc_note_readable (GpmBrightness *brightness)
 {
 	brightness->priv->ddc_unreadable = 0;
 
-	if (brightness->priv->ddc_reachable)
-		return;
-
-	if (++brightness->priv->ddc_readable < GPM_DDC_RECOVER_ROUNDS)
-		return;
-
-	gpm_brightness_ddc_set_reachable (brightness, TRUE,
-					  "value read back");
+	gpm_brightness_ddc_set_reachable (brightness, TRUE, "value read back");
 }
 
 /* libddcutil is slow on first use: ddca_init() reads its configuration and the

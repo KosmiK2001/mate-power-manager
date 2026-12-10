@@ -769,14 +769,18 @@ gpm_backlight_class_init (GpmBacklightClass *klass)
 
 	/* Exported on D-Bus as org.mate.PowerManager.Backlight.MonitorReachable:
 	 * the applet has no other way to learn that the panel stopped answering,
-	 * and without it the slider shows a cached value that is not real. */
+	 * and without it the slider shows a cached value that is not real.
+	 *
+	 * The name is the underscore form because that is what dbus-binding-tool
+	 * looks up for the XML property MonitorReachable, and it cannot carry
+	 * G_PARAM_STATIC_STRINGS: GLib asserts on a non-canonical static name. */
 	g_object_class_install_property (object_class,
 		BACKLIGHT_PROP_MONITOR_REACHABLE,
 		g_param_spec_boolean ("monitor_reachable",
 				      "MonitorReachable",
 				      "Whether the monitor still answers DDC/CI",
 				      TRUE,
-				      G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+				      G_PARAM_READABLE));
 
 	signals [BRIGHTNESS_CHANGED] =
 		g_signal_new ("brightness-changed",
