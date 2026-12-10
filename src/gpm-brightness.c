@@ -120,6 +120,7 @@ struct GpmBrightnessPrivate
 	gboolean		 ddc_locks_ready;
 	guint			 ddc_fail_streak; /* consecutive bus failures, see reopen */
 	guint			 ddc_mismatch_streak; /* writes that did not reach the panel */
+	guint			 ddc_read_fail_streak; /* unreadable rounds, see the loop */
 	gint64			 ddc_last_write_us; /* monotonic, to spot a long idle */
 	GMutex			 ddc_lock;
 	GCond			 ddc_cond;
@@ -1104,12 +1105,30 @@ gpm_brightness_ddc_worker (gpointer data)
 				continue;
 			}
 
-			/* No readable value: the monitor accepts writes but answers
-			 * the read with nonsense (or not at all).  Rewriting cannot
-			 * fix what we cannot observe, and each attempt costs a bus
-			 * transaction - leave the panel alone. */
-			if (!known)
+			/* No readable value.  Rewriting cannot be verified, but not
+			 * rewriting at all is worse: this monitor answers reads in
+			 * bursts of failures (measured 4 of 12 in a bad spell) while
+			 * a write reports success without landing, so with the read
+			 * permanently failing the loop sat here forever and the
+			 * cached value was never re-sent - the slider moved, the
+			 * monitor did not, for as long as the burst lasted.
+			 *
+			 * Rewrite once every few failed rounds instead of every
+			 * round: a write costs a bus transaction, and doing it on
+			 * every failure would hammer the monitor while it is
+			 * already unwell. */
+			if (!known) {
+				if (++brightness->priv->ddc_read_fail_streak >= 3) {
+					brightness->priv->ddc_read_fail_streak = 0;
+					g_debug ("DDC/CI: cannot read the value, "
+						 "re-sending %u%% blind", wanted);
+					brightness->priv->ddc_target = wanted;
+					brightness->priv->ddc_has_work = TRUE;
+				}
 				continue;
+			}
+
+			brightness->priv->ddc_read_fail_streak = 0;
 
 			/* The monitor answered, and with a value that is not the one
 			 * just written.  The read above only happens after the
