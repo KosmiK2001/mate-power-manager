@@ -341,6 +341,9 @@ gpm_brightness_output_set_internal (GpmBrightness *brightness, RROutput output, 
 #ifdef HAVE_DDCUTIL
 static gboolean gpm_brightness_ddc_open (GpmBrightness *brightness);
 static void     gpm_brightness_ddc_info_list_drop (void);
+#ifdef HAVE_X11
+static gboolean gpm_brightness_ddc_reinit_outputs (GpmBrightness *brightness);
+#endif
 static gboolean gpm_brightness_ddc_set (GpmBrightness *brightness, guint percentage);
 static gboolean gpm_brightness_ddc_open_busno (GpmBrightness *brightness);
 static gpointer gpm_brightness_ddc_worker (gpointer data);
@@ -775,6 +778,16 @@ gpm_brightness_ddc_reopen (GpmBrightness *brightness)
 #define GPM_DDC_SUSPECT_ROUNDS		2
 #define GPM_DDC_UNREACHABLE_ROUNDS	10
 
+/* How long the CRTCs stay switched off during a resync.  Long enough for the
+ * panel to notice the loss of sync and restart its DDC/CI channel, short enough
+ * that the user sees a blink rather than a blackout. */
+#define GPM_DDC_RESYNC_MS		2000
+
+/* A resync flickers the screen, so it is a last resort: only once the monitor
+ * has been unreachable for a while, and then rarely. */
+#define GPM_DDC_RESYNC_AFTER		12
+#define GPM_DDC_RESYNC_EVERY		8
+
 static void
 gpm_brightness_ddc_note_failure (GpmBrightness *brightness)
 {
@@ -877,6 +890,22 @@ gpm_brightness_ddc_retry_open (GpmBrightness *brightness)
 
 	if (brightness->priv->ddc_reachable)
 		return;
+
+#ifdef HAVE_X11
+	/* Last resort: the DDC/CI channel of the panel itself can be stuck while
+	 * the panel still shows a picture and still answers EDID.  A mode reset
+	 * brings it back - measured, xrandr --off/--auto restored reads that had
+	 * been failing with EIO for minutes.  Rare on purpose: it flickers. */
+	if (rounds >= GPM_DDC_RESYNC_AFTER &&
+	    (rounds - GPM_DDC_RESYNC_AFTER) % GPM_DDC_RESYNC_EVERY == 0) {
+		g_mutex_unlock (&brightness->priv->ddc_lock);
+		g_debug ("DDC/CI: resyncing the outputs after %u unreadable rounds",
+			 rounds);
+		gpm_brightness_ddc_reinit_outputs (brightness);
+		g_mutex_lock (&brightness->priv->ddc_lock);
+	}
+#endif
+
 	if (rounds != GPM_DDC_UNREACHABLE_ROUNDS && rounds % 3 != 0)
 		return;
 
@@ -886,6 +915,189 @@ gpm_brightness_ddc_retry_open (GpmBrightness *brightness)
 		g_debug ("DDC/CI: reopened the display while the monitor was away");
 	g_mutex_lock (&brightness->priv->ddc_lock);
 }
+
+#ifdef HAVE_X11
+/* Re-initialise the active outputs: switch their CRTCs off and back on with the
+ * mode they already had.
+ *
+ * This exists because of a failure that no DDC call can fix.  Measured on the
+ * live desktop after a long power-off: ddcutil still read the monitor's EDID
+ * (so the panel was powered and the bus was up), while every DDC/CI
+ * transaction on the same bus failed with EIO - the monitor's DDC/CI channel
+ * itself was stuck.  Running xrandr --off followed by --auto on that output
+ * brought it straight back, and a value written afterwards reached the panel.
+ * The panel keeps showing a picture, so this is not about DPMS: only the DDC
+ * channel needs the resync that a mode reset performs.
+ *
+ * Runs on the main loop: Xlib calls must not come from the worker thread, and
+ * the flicker has to happen where the compositor can follow it. */
+typedef struct {
+	RRCrtc   crtc;
+	RRMode   mode;
+	int      x, y;
+	Rotation rotation;
+	RROutput *outputs;
+	int      noutputs;
+} GpmCrtcSaved;
+
+typedef struct {
+	GpmBrightness  *brightness;
+	GMutex          lock;
+	GCond           cond;
+	gboolean        done;
+	gboolean        ok;
+	GpmCrtcSaved    saved[8];
+	gint            n_saved;
+	Display        *dpy;
+	XRRScreenResources *res;
+} GpmReinitJob;
+
+static gboolean gpm_brightness_ddc_reinit_restore_cb (gpointer data);
+
+static gboolean
+gpm_brightness_ddc_reinit_idle_cb (gpointer data)
+{
+	GpmReinitJob *job = data;
+	GdkDisplay   *gdk_display;
+	Display      *dpy;
+	Window        root;
+	XRRScreenResources *res;
+	gint          i;
+
+	gdk_display = gdk_display_get_default ();
+	if (gdk_display == NULL)
+		goto out;
+
+	dpy = GDK_DISPLAY_XDISPLAY (gdk_display);
+	root = DefaultRootWindow (dpy);
+	res = XRRGetScreenResourcesCurrent (dpy, root);
+	if (res == NULL)
+		goto out;
+
+	/* Collect first, flip second: XRRGetCrtcInfo is invalidated by any
+	 * config change, so the whole picture has to be taken up front. */
+	for (i = 0; i < res->noutput && job->n_saved < 8; i++) {
+		XRROutputInfo *oi;
+		XRRCrtcInfo   *ci;
+
+		oi = XRRGetOutputInfo (dpy, res, res->outputs[i]);
+		if (oi == NULL)
+			continue;
+		if (oi->crtc == None || oi->connection != RR_Connected) {
+			XRRFreeOutputInfo (oi);
+			continue;
+		}
+
+		ci = XRRGetCrtcInfo (dpy, res, oi->crtc);
+		if (ci != NULL && ci->mode != None) {
+			gboolean seen = FALSE;
+
+			for (gint k = 0; k < job->n_saved; k++)
+				if (job->saved[k].crtc == oi->crtc)
+					seen = TRUE;
+
+			if (!seen) {
+				GpmCrtcSaved *s = &job->saved[job->n_saved];
+
+				s->crtc = oi->crtc;
+				s->mode = ci->mode;
+				s->x = ci->x;
+				s->y = ci->y;
+				s->rotation = ci->rotation;
+				s->noutputs = ci->noutput;
+				s->outputs = g_new0 (RROutput,
+						     ci->noutput > 0 ? ci->noutput : 1);
+				for (gint k = 0; k < ci->noutput; k++)
+					s->outputs[k] = ci->outputs[k];
+				job->n_saved++;
+			}
+		}
+		if (ci != NULL)
+			XRRFreeCrtcInfo (ci);
+		XRRFreeOutputInfo (oi);
+	}
+
+	job->dpy = dpy;
+	job->res = res;
+
+	if (job->n_saved == 0) {
+		XRRFreeScreenResources (res);
+		job->res = NULL;
+		goto out;
+	}
+
+	for (i = 0; i < job->n_saved; i++)
+		XRRSetCrtcConfig (dpy, res, job->saved[i].crtc, CurrentTime,
+				  0, 0, None, RR_Rotate_0, NULL, 0);
+	XSync (dpy, False);
+
+	/* Wait on a timeout, not here: sleeping in an idle callback freezes the
+	 * daemon's main loop, and with it every D-Bus call the panel makes. */
+	g_timeout_add (GPM_DDC_RESYNC_MS,
+		       gpm_brightness_ddc_reinit_restore_cb, job);
+	return G_SOURCE_REMOVE;
+
+out:
+	g_mutex_lock (&job->lock);
+	job->done = TRUE;
+	g_cond_signal (&job->cond);
+	g_mutex_unlock (&job->lock);
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean
+gpm_brightness_ddc_reinit_restore_cb (gpointer data)
+{
+	GpmReinitJob *job = data;
+	gint          i;
+
+	for (i = 0; i < job->n_saved; i++) {
+		GpmCrtcSaved *s = &job->saved[i];
+
+		XRRSetCrtcConfig (job->dpy, job->res, s->crtc, CurrentTime,
+				  s->x, s->y, s->mode, s->rotation,
+				  s->outputs, s->noutputs);
+		g_free (s->outputs);
+	}
+	XSync (job->dpy, False);
+	XRRFreeScreenResources (job->res);
+	job->ok = TRUE;
+
+	g_mutex_lock (&job->lock);
+	job->done = TRUE;
+	g_cond_signal (&job->cond);
+	g_mutex_unlock (&job->lock);
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean
+gpm_brightness_ddc_reinit_outputs (GpmBrightness *brightness)
+{
+	GpmReinitJob job;
+	gboolean     ok;
+
+	if (gdk_display_get_default () == NULL)
+		return FALSE;
+
+	memset (&job, 0, sizeof (job));
+	job.brightness = brightness;
+	g_mutex_init (&job.lock);
+	g_cond_init (&job.cond);
+
+	g_idle_add (gpm_brightness_ddc_reinit_idle_cb, &job);
+
+	g_mutex_lock (&job.lock);
+	while (!job.done)
+		g_cond_wait (&job.cond, &job.lock);
+	ok = job.ok;
+	g_mutex_unlock (&job.lock);
+
+	g_cond_clear (&job.cond);
+	g_mutex_clear (&job.lock);
+
+	return ok;
+}
+#endif /* HAVE_X11 */
 
 /* libddcutil is slow on first use: ddca_init() reads its configuration and the
  * display scan probes every i2c bus (measured: ~7 s on this machine).  Doing
@@ -1102,11 +1314,17 @@ gpm_brightness_ddc_get (GpmBrightness *brightness, guint *percentage)
 	}
 
 	for (i = 0; i < GPM_DDC_RETRIES; i++) {
+		DDCA_Status rc;
+
 		gpm_brightness_ddc_mark_op (brightness);
-		if (ddca_get_non_table_vcp_value (brightness->priv->ddc_handle,
-						  GPM_DDC_BRIGHTNESS_CODE,
-						  &val) != DDCRC_OK)
+		rc = ddca_get_non_table_vcp_value (brightness->priv->ddc_handle,
+						   GPM_DDC_BRIGHTNESS_CODE,
+						   &val);
+		if (rc != DDCRC_OK) {
+			g_debug ("DDC read attempt %d: rc=%d (%s)", i, rc,
+				 ddca_rc_name (rc));
 			continue;
+		}
 
 		max = ((guint) val.sh << 8) | val.sl;
 		cur = ((guint) val.mh << 8) | val.ml;
@@ -1118,8 +1336,11 @@ gpm_brightness_ddc_get (GpmBrightness *brightness, guint *percentage)
 		 * maximum is 100.  Reporting that as a percentage puts the slider
 		 * past its end and makes the re-assert logic rewrite the value
 		 * forever, so an implausible reply counts as no reply. */
-		if (max == 0 || max > 1000 || cur > max)
+		if (max == 0 || max > 1000 || cur > max) {
+			g_debug ("DDC read attempt %d: implausible cur=%u max=%u",
+				 i, cur, max);
 			continue;
+		}
 
 		*percentage = (cur * 100 + max / 2) / max;
 		gpm_brightness_ddc_note_success (brightness);
