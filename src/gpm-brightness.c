@@ -1238,8 +1238,13 @@ gpm_brightness_ddc_open (GpmBrightness *brightness)
 			if (ddca_get_non_table_vcp_value (brightness->priv->ddc_handle,
 							  GPM_DDC_BRIGHTNESS_CODE,
 							  &val) == DDCRC_OK) {
-				guint max = ((guint) val.sh << 8) | val.sl;
-				guint cur = ((guint) val.mh << 8) | val.ml;
+				/* mh/ml is the maximum, sh/sl is the current value: measured on
+				 * this panel by setting 30 and reading the reply -
+				 * mh/ml=100 (maximum), sh/sl=30 (current).  Reading them
+				 * the other way round made every value below the maximum
+				 * look like corruption. */
+				guint max = ((guint) val.mh << 8) | val.ml;
+				guint cur = ((guint) val.sh << 8) | val.sl;
 
 				/* A corrupted reply looks like a plausible small maximum
 				 * (measured: 33 for a monitor whose maximum is 100), and the
@@ -1319,8 +1324,10 @@ gpm_brightness_ddc_get (GpmBrightness *brightness, guint *percentage)
 			continue;
 		}
 
-		max = ((guint) val.sh << 8) | val.sl;
-		cur = ((guint) val.mh << 8) | val.ml;
+		/* See the note in the open path: mh/ml is the maximum, sh/sl
+		 * is the current value, not the other way round. */
+		max = ((guint) val.mh << 8) | val.ml;
+		cur = ((guint) val.sh << 8) | val.sl;
 		if (max == 0)
 			max = brightness->priv->ddc_max;
 
