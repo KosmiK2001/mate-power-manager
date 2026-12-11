@@ -345,7 +345,6 @@ static void     gpm_brightness_ddc_info_list_drop (void);
 static gboolean gpm_brightness_ddc_reinit_outputs (GpmBrightness *brightness);
 #endif
 static gboolean gpm_brightness_ddc_set (GpmBrightness *brightness, guint percentage);
-static gboolean gpm_brightness_ddc_open_busno (GpmBrightness *brightness);
 static gpointer gpm_brightness_ddc_worker (gpointer data);
 static gboolean gpm_brightness_ddc_failed_cb (gpointer data);
 static gboolean gpm_brightness_ddc_ready_cb (gpointer data);
@@ -700,30 +699,6 @@ gpm_brightness_setup_display (GpmBrightness *brightness)
 }
 
 #ifdef HAVE_DDCUTIL
-/* Detection on this driver intermittently returns an empty list even though the
- * monitor answers; address the known bus directly instead of giving up. */
-static gboolean
-gpm_brightness_ddc_open_busno (GpmBrightness *brightness)
-{
-	DDCA_Display_Identifier did = NULL;
-	DDCA_Status rc;
-	gboolean ok = FALSE;
-
-	if (ddca_create_busno_display_identifier (GPM_DDC_BUSNO, &did) != DDCRC_OK ||
-	    did == NULL)
-		return FALSE;
-
-	rc = ddca_open_display2 (did, TRUE, &brightness->priv->ddc_handle);
-	g_debug ("DDC open by busno %d: rc=%d (%s)", GPM_DDC_BUSNO, rc,
-		 ddca_rc_name (rc));
-	if (rc == DDCRC_OK && brightness->priv->ddc_handle != NULL)
-		ok = TRUE;
-
-	ddca_free_display_identifier (did);
-
-	return ok;
-}
-
 /* A handle opened before the monitor was power-cycled keeps answering OK while
  * its writes go nowhere; reopening is the only way out. */
 static gboolean
@@ -903,11 +878,26 @@ gpm_brightness_ddc_retry_open (GpmBrightness *brightness)
 			 rounds);
 		gpm_brightness_ddc_reinit_outputs (brightness);
 		g_mutex_lock (&brightness->priv->ddc_lock);
+
+		/* The resync is what makes the panel answer again, but the handle
+		 * and the list describe the state before it, so reopening right
+		 * away is part of the operation rather than a later step. */
+		g_mutex_unlock (&brightness->priv->ddc_lock);
+		if (gpm_brightness_ddc_reopen (brightness))
+			g_debug ("DDC/CI: reopened after the resync");
+		g_mutex_lock (&brightness->priv->ddc_lock);
+		return;
 	}
 #endif
 
-	if (rounds != GPM_DDC_UNREACHABLE_ROUNDS && rounds % 3 != 0)
-		return;
+	/* Reopen more eagerly when there is no handle at all: nothing can work
+	 * without one, and waiting three rounds only delays the recovery. */
+	{
+		guint every = brightness->priv->ddc_handle == NULL ? 2 : 3;
+
+		if (rounds != GPM_DDC_UNREACHABLE_ROUNDS && rounds % every != 0)
+			return;
+	}
 
 	/* Reopening scans the buses: never hold the lock the D-Bus calls want. */
 	g_mutex_unlock (&brightness->priv->ddc_lock);
@@ -1207,40 +1197,35 @@ gpm_brightness_ddc_open (GpmBrightness *brightness)
 
 	/* The bus answers through the nVidia driver intermittently: a single failed
 	 * open is not evidence that the monitor has no DDC/CI. */
+	/* The display list is the only route that works here: opening by bus
+	 * number identifier returns DDCRC_INVALID_DISPLAY (-3020) on this
+	 * libddcutil, measured on a fresh process as well as inside the daemon,
+	 * while the CLI - which goes through the list - succeeds.
+	 *
+	 * A handle opened from a list entry can also outlive the monitor it
+	 * described: after a long power-off it opened with DDCRC_OK and then
+	 * read nothing.  So each attempt rescans rather than trusting the cached
+	 * list. */
 	for (gint attempt = 0; attempt < GPM_DDC_OPEN_RETRIES && !opened; attempt++) {
 		list = gpm_brightness_ddc_info_list ();
-		if (list == NULL) {
-			if (gpm_brightness_ddc_open_busno (brightness))
-				opened = TRUE;
-			if (!opened)
-				g_usleep (G_USEC_PER_SEC / 3);
-			continue;
+
+		if (list != NULL) {
+			for (guint i = 0; i < list->ct && !opened; i++) {
+				DDCA_Status rc;
+
+				rc = ddca_open_display2 (list->info[i].dref, TRUE,
+							 &brightness->priv->ddc_handle);
+				g_debug ("DDC open attempt %d display %u: rc=%d (%s)",
+					 attempt, i, rc, ddca_rc_name (rc));
+				if (rc == DDCRC_OK && brightness->priv->ddc_handle != NULL)
+					opened = TRUE;
+			}
 		}
 
-		if (list->ct == 0) {
-			/* Detection succeeded but found nothing, while the bus itself
-			 * still answers.  Do not treat an empty list as proof that
-			 * there is no monitor: address the known bus directly. */
-			if (gpm_brightness_ddc_open_busno (brightness))
-				opened = TRUE;
-			if (!opened)
-				g_usleep (G_USEC_PER_SEC / 3);
-			continue;
-		}
-
-		for (guint i = 0; i < list->ct && !opened; i++) {
-			DDCA_Status rc;
-
-			rc = ddca_open_display2 (list->info[i].dref, TRUE,
-						 &brightness->priv->ddc_handle);
-			g_debug ("DDC open attempt %d display %u: rc=%d (%s)", attempt, i,
-				 rc, ddca_rc_name (rc));
-			if (rc == DDCRC_OK && brightness->priv->ddc_handle != NULL)
-				opened = TRUE;
-		}
-
-		if (!opened)
+		if (!opened) {
+			gpm_brightness_ddc_info_list_drop ();
 			g_usleep (G_USEC_PER_SEC / 3);
+		}
 	}
 
 	if (opened) {
@@ -1311,6 +1296,14 @@ gpm_brightness_ddc_get (GpmBrightness *brightness, guint *percentage)
 	if (!gpm_brightness_ddc_ready (brightness, FALSE)) {
 		*percentage = brightness->priv->cache_percentage;
 		return TRUE;
+	}
+
+	/* No handle means no bus access at all: every libddcutil call would come
+	 * back DDCRC_ARG (measured, three wasted transactions per round).  Return
+	 * the failure straight away so the worker gets back to reopening. */
+	if (brightness->priv->ddc_handle == NULL) {
+		g_debug ("DDC/CI: no display handle to read from");
+		return FALSE;
 	}
 
 	for (i = 0; i < GPM_DDC_RETRIES; i++) {
