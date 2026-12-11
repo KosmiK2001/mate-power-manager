@@ -287,6 +287,18 @@ gpm_backlight_brightness_evaluate_and_set (GpmBacklight *backlight, gboolean int
 		return FALSE;
 	}
 
+	/* An external monitor keeps its own brightness, and the policy must not
+	 * push a stored value onto it.  Measured: the stored default is 100 and
+	 * the daemon applied it whenever it started or changed power state, so a
+	 * panel that had been set to 40 by hand came back at 100 after every
+	 * power cycle - and, while the value was still being read, the same path
+	 * wrote 0 and turned the screen black.  Only an explicit request (the
+	 * applet, the keys, D-Bus) may change the monitor. */
+	if (gpm_brightness_uses_ddc (backlight->priv->brightness)) {
+		g_debug ("DDC/CI: the policy does not write to an external monitor");
+		return FALSE;
+	}
+
 	/* get the last set brightness */
 	brightness = backlight->priv->master_percentage / 100.0f;
 	g_debug ("1. main brightness %f", brightness);

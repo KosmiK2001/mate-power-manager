@@ -69,6 +69,11 @@ gboolean	 gpm_brightness_set		(GpmBrightness		*brightness,
  * cached percentage can no longer be trusted (a panel switched off at its own
  * front panel looks exactly like this). */
 gboolean	 gpm_brightness_get_monitor_reachable (GpmBrightness	*brightness);
+/* TRUE when the brightness lives in an external monitor driven over DDC/CI.
+* Such a monitor keeps its own level in its own memory, so the daemon must not
+* push a stored value onto it at startup - doing that silently overrides what
+* the user set with the monitor's own buttons. */
+gboolean	 gpm_brightness_uses_ddc	(GpmBrightness		*brightness);
 
 G_END_DECLS
 
