@@ -340,6 +340,7 @@ gpm_brightness_output_set_internal (GpmBrightness *brightness, RROutput output, 
 
 #ifdef HAVE_DDCUTIL
 static gboolean gpm_brightness_ddc_open (GpmBrightness *brightness);
+static void     gpm_brightness_ddc_info_list_drop (void);
 static gboolean gpm_brightness_ddc_set (GpmBrightness *brightness, guint percentage);
 static gboolean gpm_brightness_ddc_open_busno (GpmBrightness *brightness);
 static gpointer gpm_brightness_ddc_worker (gpointer data);
@@ -730,6 +731,11 @@ gpm_brightness_ddc_reopen (GpmBrightness *brightness)
 		brightness->priv->ddc_handle = NULL;
 	}
 
+	/* The handle is not the only thing that goes stale: the display list it
+	 * was opened from can outlive the monitor it described, and reopening
+	 * from that list keeps producing a handle that reads nothing. */
+	gpm_brightness_ddc_info_list_drop ();
+
 	return gpm_brightness_ddc_open (brightness);
 }
 
@@ -859,6 +865,28 @@ gpm_brightness_ddc_note_readable (GpmBrightness *brightness)
 	gpm_brightness_ddc_set_reachable (brightness, TRUE, "value read back");
 }
 
+/* Called with ddc_lock held, after a round failed.  While the monitor is
+ * unreachable the handle and its display list are the likeliest things to be
+ * wrong, so reopen them every few rounds instead of waiting for the generic
+ * failure counter - which at the slow interval meant up to two minutes of a
+ * monitor that is already switched back on. */
+static void
+gpm_brightness_ddc_retry_open (GpmBrightness *brightness)
+{
+	guint rounds = brightness->priv->ddc_unreadable;
+
+	if (brightness->priv->ddc_reachable)
+		return;
+	if (rounds != GPM_DDC_UNREACHABLE_ROUNDS && rounds % 3 != 0)
+		return;
+
+	/* Reopening scans the buses: never hold the lock the D-Bus calls want. */
+	g_mutex_unlock (&brightness->priv->ddc_lock);
+	if (gpm_brightness_ddc_reopen (brightness))
+		g_debug ("DDC/CI: reopened the display while the monitor was away");
+	g_mutex_lock (&brightness->priv->ddc_lock);
+}
+
 /* libddcutil is slow on first use: ddca_init() reads its configuration and the
  * display scan probes every i2c bus (measured: ~7 s on this machine).  Doing
  * that when the user switches from gamma to ddc made the first slider move feel
@@ -918,6 +946,30 @@ gpm_brightness_ddc_info_list (void)
 	g_mutex_unlock (&ddc_init_lock);
 
 	return list;
+}
+
+/* Drop the cached display list so the next open rescans the buses.
+ *
+ * The list is built once and kept, but it is only valid while the monitor is
+ * there: measured on this machine, after a long power-off the daemon held a
+ * list whose reference no longer opened a working handle - every read failed
+ * while ddcutil on the same bus answered 8 reads out of 8, and the daemon
+ * stayed "unreachable" until it was restarted.  Rebuilding is expensive (a bus
+ * scan), so it only happens on a reopen, never on the normal path.
+ *
+ * trylock: the warm-up thread may be scanning right now; a failed trylock just
+ * means the cache is being rebuilt anyway. */
+static void
+gpm_brightness_ddc_info_list_drop (void)
+{
+	if (!g_mutex_trylock (&ddc_init_lock))
+		return;
+
+	if (ddc_info_cache != NULL) {
+		ddca_free_display_info_list (ddc_info_cache);
+		ddc_info_cache = NULL;
+	}
+	g_mutex_unlock (&ddc_init_lock);
 }
 
 static gpointer
@@ -1189,6 +1241,7 @@ gpm_brightness_ddc_worker (gpointer data)
 				g_mutex_lock (&brightness->priv->ddc_lock);
 				brightness->priv->ddc_reassert =
 					gpm_brightness_ddc_note_unreadable (brightness);
+				gpm_brightness_ddc_retry_open (brightness);
 				continue;
 			}
 
@@ -1229,6 +1282,7 @@ gpm_brightness_ddc_worker (gpointer data)
 				 * (measured: ~2100 transactions an hour). */
 				brightness->priv->ddc_reassert =
 					gpm_brightness_ddc_note_unreadable (brightness);
+				gpm_brightness_ddc_retry_open (brightness);
 
 				if (++brightness->priv->ddc_read_fail_streak >= 3) {
 					brightness->priv->ddc_read_fail_streak = 0;
