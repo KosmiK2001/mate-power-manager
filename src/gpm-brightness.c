@@ -78,6 +78,12 @@
 #define GPM_DDC_BUSNO		3
 /* Measured on the SMBX2235: eight reads with no pause succeed 5/8, with a
  * 0.5 s pause 7/8.  Keep roughly that much space between bus operations. */
+/* Dragging the slider sends a value every few tens of milliseconds and the
+ * worker coalesces them, so brightness moves in steps rather than continuously.
+ * Measured: shortening this to 120 ms does not help - writes then collide with
+ * each other and come back DDCRC_RETRIES, three attempts for a single value and
+ * over two seconds of delay.  450 ms is the point where every write lands on
+ * the first try, which is the faster experience despite the bigger step. */
 #define GPM_DDC_MIN_INTERVAL_MS	450
 #endif
 

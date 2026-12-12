@@ -127,10 +127,14 @@ gpm_debug_log_handler (const gchar    *log_domain,
 		       gpointer        user_data)
 {
 	FILE *stream = user_data;
+	GDateTime *now = g_date_time_new_now_local ();
 
-	fprintf (stream, "%s: %s\n",
+	fprintf (stream, "%s %s: %s\n",
+		 now != NULL ? g_date_time_format (now, "%H:%M:%S.%f") : "-",
 		 log_domain != NULL ? log_domain : "PowerManager", message);
 	fflush (stream);
+	if (now != NULL)
+		g_date_time_unref (now);
 }
 
 /**
