@@ -129,7 +129,6 @@ struct GpmBrightnessPrivate
 	guint			 ddc_read_fail_streak; /* unreadable rounds, see the loop */
 	guint			 ddc_unreadable;  /* consecutive rounds with no value */
 	gboolean		 ddc_reachable;   /* what D-Bus tells the applet */
-	gboolean		 ddc_adopted;     /* the monitor's own level has been read */
 	gint64			 ddc_last_write_us; /* monotonic, to spot a long idle */
 	GMutex			 ddc_lock;
 	GCond			 ddc_cond;
@@ -887,10 +886,16 @@ gpm_brightness_ddc_announce_cb (gpointer data)
 	GpmBrightness *brightness = GPM_BRIGHTNESS (data);
 	guint          value;
 
-	g_mutex_lock (&brightness->priv->ddc_lock);
-	value = brightness->priv->cache_percentage;
-	brightness->priv->ddc_adopted = TRUE;
-	g_mutex_unlock (&brightness->priv->ddc_lock);
+	/* The lock may not exist yet: this can run before the worker had a chance
+	 * to create it, and unlocking a mutex that was never locked aborts the
+	 * daemon ("Attempt to unlock mutex that was not locked"). */
+	if (brightness->priv->ddc_locks_ready) {
+		g_mutex_lock (&brightness->priv->ddc_lock);
+		value = brightness->priv->cache_percentage;
+		g_mutex_unlock (&brightness->priv->ddc_lock);
+	} else {
+		value = brightness->priv->cache_percentage;
+	}
 
 	g_debug ("DDC/CI: adopting %u%% from the monitor", value);
 	g_signal_emit (brightness, signals [BRIGHTNESS_CHANGED], 0, value);
@@ -1068,11 +1073,15 @@ gpm_brightness_ddc_open (GpmBrightness *brightness)
 		}
 		g_debug ("DDC maximum brightness: %u", brightness->priv->ddc_max);
 
-		/* Read the level straight away and adopt it.  Without this the policy
-		 * keeps its own stored number (which starts at zero) and pushes it at
-		 * the monitor - measured, that turned the screen black while the panel
-		 * was at 100%.  Doing it here means the very first thing the daemon
-		 * learns about the monitor is what the monitor actually shows. */
+		/* Read the level straight away and adopt it - but only while nothing
+		 * is known yet.  Doing this on every open was a bug: a write that
+		 * returns DDCRC_RETRIES makes the daemon reopen the display, the
+		 * adopt block then read the monitor's *old* level and announce it,
+		 * and the applet pulled the slider back to that old value right
+		 * after the user had moved it. */
+		if (brightness->priv->cache_trusted)
+			return opened;
+
 		for (gint i = 0; i < GPM_DDC_OPEN_RETRIES; i++) {
 			if (ddca_get_non_table_vcp_value (brightness->priv->ddc_handle,
 							  GPM_DDC_BRIGHTNESS_CODE,
@@ -1291,7 +1300,11 @@ gpm_brightness_ddc_worker (gpointer data)
 			 * a stale handle was never detected and DDC/CI stayed dead
 			 * until the daemon restarted.  With cache_trusted FALSE the
 			 * read only refreshes the cache and may reopen the handle. */
-			if (!brightness->priv->cache_trusted) {
+			/* A zero is not a level worth defending: it is either the initial
+			 * value of the cache or a value that must not be written at all,
+			 * so treat it like "nothing known" and only probe. */
+			if (!brightness->priv->cache_trusted ||
+			    brightness->priv->cache_percentage == 0) {
 				guint probe = 0;
 
 				g_mutex_unlock (&brightness->priv->ddc_lock);
@@ -1301,13 +1314,17 @@ gpm_brightness_ddc_worker (gpointer data)
 					brightness->priv->cache_trusted = TRUE;
 					brightness->priv->ddc_target = probe;
 					gpm_brightness_ddc_note_readable (brightness);
-					g_mutex_unlock (&brightness->priv->ddc_lock);
 					/* Tell the policy what the monitor really shows, so it
 					 * stops defending its own stored number. */
 					g_idle_add (gpm_brightness_ddc_announce_cb,
 						    g_object_ref (brightness));
 					g_debug ("DDC/CI: monitor answered, brightness %u%%",
 						 probe);
+					/* The loop continues with the lock held: it is
+					 * released at the top of the next iteration, and
+					 * leaving it unlocked here makes the next unlock
+					 * act on a mutex nobody holds - measured, that
+					 * aborts the daemon outright. */
 					continue;
 				}
 				g_mutex_lock (&brightness->priv->ddc_lock);
@@ -1490,15 +1507,14 @@ gpm_brightness_ddc_set (GpmBrightness *brightness, guint percentage)
 	if (max == 0)
 		return FALSE;
 
-	/* Nothing may be written before the monitor's own value has been adopted.
-	 * The policy's stored brightness starts at zero, and it pushes that onto
-	 * the monitor as soon as it sees the DDC backend - measured twice, the
-	 * panel went black while it was physically at 100%.  The worker reads and
-	 * announces the real value within a couple of seconds of opening the
-	 * display, so writes are simply dropped until then. */
-	if (!brightness->priv->ddc_adopted) {
-		g_debug ("DDC/CI: dropping the write of %u%%, the monitor has not "
-			 "been read yet", percentage);
+	/* Never drive an external monitor to zero.  Unlike a laptop panel there is
+	 * no backlight device to switch it back on: 0% looks exactly like a dead
+	 * screen, and the only way out is another machine.  Measured twice during
+	 * this work - the daemon wrote 0% because its own policy started at zero,
+	 * and the display went black.  A monitor's lowest usable level is a few
+	 * percent anyway. */
+	if (percentage == 0) {
+		g_debug ("DDC/CI: refusing to write 0%%, that blanks the monitor");
 		return FALSE;
 	}
 
