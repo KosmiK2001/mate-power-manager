@@ -78,7 +78,20 @@ typedef struct{
 	/* the slider action delaying */
 	guint slider_delay_id;
 	gboolean slider_dragging;	/* the user is holding the slider */
+	guint level_requested;		/* what the user last asked for */
+	gint64 settle_until;		/* monotonic, while the daemon catches up */
 } GpmBrightnessApplet;
+
+/* The daemon applies a written value through a worker that coalesces requests
+ * and pauses ~450 ms between bus operations, so it reports back values the user
+ * has already moved past.  Those late reports must not drag the handle back:
+ * measured, releasing the slider at 40 made it jump back to 65, the intermediate
+ * value the worker happened to send.
+ *
+ * Until this window expires, a report that does not match what the user asked
+ * for is ignored.  Anything after it is accepted, so a real change made by
+ * another client (a media key, another applet) still shows up. */
+#define GPM_APPLET_SETTLE_US	(2500 * 1000)
 
 typedef struct{
 	MatePanelAppletClass	parent_class;
@@ -263,6 +276,11 @@ gpm_applet_set_brightness (GpmBrightnessApplet *applet)
 	dbus_g_proxy_call_no_reply (applet->proxy, "SetBrightness",
 				    G_TYPE_UINT, applet->level,
 				    G_TYPE_INVALID);
+	/* Remember what was asked for and how long the daemon may take to settle:
+	 * reports that disagree before then are intermediate values on their way
+	 * to this one, not the user changing their mind. */
+	applet->level_requested = applet->level;
+	applet->settle_until = g_get_monotonic_time () + GPM_APPLET_SETTLE_US;
 	ret = TRUE;
 
 	return ret;
@@ -1403,6 +1421,22 @@ brightness_changed_cb (DBusGProxy          *proxy,
 		       GpmBrightnessApplet *applet)
 {
 	g_debug ("BrightnessChanged detected: %u\n", brightness);
+
+	/* Drop the daemon's late reports while it is still working through what
+	 * the user asked for: with a coalescing worker the value it announces can
+	 * be an intermediate one, and taking it would snap the handle back - the
+	 * user drags to 40, the monitor goes to 40, and the slider jumps back to
+	 * 65 because that write landed first. */
+	if (applet->settle_until != 0) {
+		if (g_get_monotonic_time () < applet->settle_until &&
+		    brightness != applet->level_requested) {
+			g_debug ("ignoring the stale report of %u%%, asked for %u%%",
+				 brightness, applet->level_requested);
+			return;
+		}
+		applet->settle_until = 0;
+	}
+
 	applet->level = brightness;
 
 	/* Switching the backend resets the level in the daemon.  Without this the
