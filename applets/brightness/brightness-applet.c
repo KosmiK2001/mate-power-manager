@@ -1426,12 +1426,21 @@ brightness_changed_cb (DBusGProxy          *proxy,
 	 * the user asked for: with a coalescing worker the value it announces can
 	 * be an intermediate one, and taking it would snap the handle back - the
 	 * user drags to 40, the monitor goes to 40, and the slider jumps back to
-	 * 65 because that write landed first. */
+	 * 65 because that write landed first.
+	 *
+	 * The window expires on TIME only, never on the first matching report.
+	 * Measured: closing it at the first match let a second, older report -
+	 * the previous value, announced by the write that was still being
+	 * verified - arrive with no window left and pull the handle back. */
 	if (applet->settle_until != 0) {
-		if (g_get_monotonic_time () < applet->settle_until &&
-		    brightness != applet->level_requested) {
-			g_debug ("ignoring the stale report of %u%%, asked for %u%%",
-				 brightness, applet->level_requested);
+		if (g_get_monotonic_time () < applet->settle_until) {
+			if (brightness != applet->level_requested) {
+				g_debug ("ignoring the stale report of %u%%, asked for %u%%",
+					 brightness, applet->level_requested);
+				return;
+			}
+			/* The user's own value: nothing to update, the handle is
+			 * already there. */
 			return;
 		}
 		applet->settle_until = 0;
