@@ -1181,6 +1181,32 @@ gpm_brightness_ddc_mark_op (GpmBrightness *brightness)
 
 /* Writes wait for their turn; reads that come too soon report "use the cache"
  * instead of queueing another transaction on a bus that drops them. */
+/* Writes wait for their turn; a read that arrives before the slot is free is
+ * SKIPPED, not answered from the cache.
+ *
+ * Answering with the cache was the reason the daemon went silent after a failed
+ * read: ddc_get() reported success, the caller believed it had a fresh value,
+ * reset the failure counters, took the "value matches" branch and looped -
+ * forever, with the channel stuck and no recovery ever running.  Measured: the
+ * log showed two EIO attempts and then nothing at all while the monitor was
+ * switched back on and working.
+ *
+ * %FALSE now means "no bus access this round", and every caller treats it as
+ * such. */
+static gboolean
+gpm_brightness_ddc_slot_free (GpmBrightness *brightness)
+{
+	gint64 elapsed;
+
+	if (brightness->priv->ddc_last_op == 0)
+		return TRUE;
+
+	elapsed = g_get_monotonic_time () - brightness->priv->ddc_last_op;
+
+	return elapsed >= GPM_DDC_MIN_INTERVAL_MS * 1000;
+}
+
+/* Writes wait for their turn instead of being dropped. */
 static gboolean
 gpm_brightness_ddc_ready (GpmBrightness *brightness, gboolean block)
 {
@@ -1202,24 +1228,44 @@ gpm_brightness_ddc_ready (GpmBrightness *brightness, gboolean block)
 }
 
 static gboolean
-gpm_brightness_ddc_get (GpmBrightness *brightness, guint *percentage)
+gpm_brightness_ddc_get (GpmBrightness *brightness, guint *percentage,
+			gboolean *skipped)
 {
+	if (skipped != NULL)
+		*skipped = FALSE;
 	DDCA_Non_Table_Vcp_Value val;
 	guint max;
 	guint cur;
 	gint i;
 
-	if (!gpm_brightness_ddc_ready (brightness, FALSE)) {
+	if (!gpm_brightness_ddc_slot_free (brightness)) {
+		/* No bus access allowed this round.  Report "skipped" so the
+		 * caller neither mistakes the cached number for a fresh one nor
+		 * starts a recovery - nothing is wrong with the display, the
+		 * previous transaction simply has not aged out.  The worker
+		 * loops again in two seconds. */
+		g_debug ("DDC/CI: read skipped, the bus slot is still busy");
 		*percentage = brightness->priv->cache_percentage;
-		return TRUE;
+		if (skipped != NULL)
+			*skipped = TRUE;
+		return FALSE;
 	}
 
-	/* No handle means no bus access at all: every libddcutil call would come
-	 * back DDCRC_ARG (measured, three wasted transactions per round).  Return
-	 * the failure straight away so the worker gets back to reopening. */
+	/* No handle means no bus access at all, so go straight to recovery
+	 * instead of trying a read that cannot work.  The recovery has to happen
+	 * here and not at the call site: the worker's other branch only reopens
+	 * while the cache is untrusted, and this path runs with a trusted cache -
+	 * measured, the daemon then sat for minutes logging "no display handle
+	 * to read from" with no single attempt to open one. */
 	if (brightness->priv->ddc_handle == NULL) {
-		g_debug ("DDC/CI: no display handle to read from");
-		return FALSE;
+		g_debug ("DDC/CI: no display handle, reopening");
+
+		g_mutex_lock (&brightness->priv->ddc_lock);
+		gpm_brightness_ddc_retry_open (brightness);
+		g_mutex_unlock (&brightness->priv->ddc_lock);
+
+		if (brightness->priv->ddc_handle == NULL)
+			return FALSE;
 	}
 
 	for (i = 0; i < GPM_DDC_RETRIES; i++) {
@@ -1254,6 +1300,8 @@ gpm_brightness_ddc_get (GpmBrightness *brightness, guint *percentage)
 		}
 
 		*percentage = (cur * 100 + max / 2) / max;
+		g_debug ("DDC read attempt %d OK: cur=%u max=%u -> %u%%",
+			 i, cur, max, *percentage);
 		gpm_brightness_ddc_note_success (brightness);
 		return TRUE;
 	}
@@ -1267,6 +1315,9 @@ gpm_brightness_ddc_get (GpmBrightness *brightness, guint *percentage)
 	 * Called without ddc_lock held (every reader unlocks before it talks to
 	 * the bus), so the lock is taken here around the reopen and released
 	 * again - retry_open expects to be called with it held. */
+	g_debug ("DDC/CI: all %d read attempts failed, starting recovery",
+		 GPM_DDC_RETRIES);
+
 	g_mutex_lock (&brightness->priv->ddc_lock);
 	gpm_brightness_ddc_retry_open (brightness);
 	g_mutex_unlock (&brightness->priv->ddc_lock);
@@ -1339,6 +1390,7 @@ gpm_brightness_ddc_worker (gpointer data)
 	while (!brightness->priv->ddc_stop || brightness->priv->ddc_has_work) {
 		guint target;
 		gboolean ok;
+		gboolean skipped;
 		gboolean retry = FALSE;
 		gint64 deadline;
 
@@ -1376,7 +1428,7 @@ gpm_brightness_ddc_worker (gpointer data)
 				guint probe = 0;
 
 				g_mutex_unlock (&brightness->priv->ddc_lock);
-				if (gpm_brightness_ddc_get (brightness, &probe)) {
+				if (gpm_brightness_ddc_get (brightness, &probe, NULL)) {
 					g_mutex_lock (&brightness->priv->ddc_lock);
 					brightness->priv->cache_percentage = probe;
 					brightness->priv->cache_trusted = TRUE;
@@ -1406,7 +1458,7 @@ gpm_brightness_ddc_worker (gpointer data)
 
 			/* The read talks to the bus: never hold the lock for it. */
 			g_mutex_unlock (&brightness->priv->ddc_lock);
-			known = gpm_brightness_ddc_get (brightness, &current);
+			known = gpm_brightness_ddc_get (brightness, &current, &skipped);
 			g_mutex_lock (&brightness->priv->ddc_lock);
 
 			if (known)
@@ -1430,6 +1482,15 @@ gpm_brightness_ddc_worker (gpointer data)
 			 * round: a write costs a bus transaction, and doing it on
 			 * every failure would hammer the monitor while it is
 			 * already unwell. */
+			if (!known && skipped) {
+				/* The bus slot was still busy: nothing was tried and
+				 * nothing is wrong.  Come back next round without
+				 * touching counters or reopening. */
+				brightness->priv->ddc_reassert =
+					GPM_DDC_FIRST_WRITE_CHECK;
+				continue;
+			}
+
 			if (!known) {
 				/* Back off while the monitor is gone: two
 				 * seconds while it may just be asleep, the
