@@ -766,15 +766,17 @@ gpm_brightness_ddc_reopen (GpmBrightness *brightness)
 static void
 gpm_brightness_ddc_note_failure (GpmBrightness *brightness)
 {
-	if (++brightness->priv->ddc_fail_streak < GPM_DDC_REOPEN_AFTER)
-		return;
+	/* Only counts.  Recovery lives in gpm_brightness_ddc_get(): it reopens
+	 * and kicks on the first failed round, which is the only place that can
+	 * do it without holding ddc_lock (the reads unlock before touching the
+	 * bus).  Reopening from here as well meant doing a bus scan with the
+	 * lock held, blocking every D-Bus call the panel makes. */
+	if (brightness->priv->ddc_fail_streak < GPM_DDC_REOPEN_AFTER)
+		brightness->priv->ddc_fail_streak++;
 
-	brightness->priv->ddc_fail_streak = 0;
-	g_debug ("DDC/CI: %d failures in a row, reopening the display handle",
-		 GPM_DDC_REOPEN_AFTER);
-
-	if (!gpm_brightness_ddc_reopen (brightness))
-		g_debug ("DDC/CI: reopen did not find the monitor yet");
+	if (brightness->priv->ddc_fail_streak == GPM_DDC_REOPEN_AFTER)
+		g_debug ("DDC/CI: %d failed reads in a row",
+			 GPM_DDC_REOPEN_AFTER);
 }
 
 static void
@@ -877,8 +879,15 @@ gpm_brightness_ddc_note_readable (GpmBrightness *brightness)
 static void
 gpm_brightness_ddc_retry_open (GpmBrightness *brightness)
 {
-	if (brightness->priv->ddc_reachable)
-		return;
+	/* No `ddc_reachable` guard here on purpose.  That flag only flips after
+	 * ten rounds in a row without a readable value, and `note_readable`
+	 * clears the run counter - so on a channel that fails a read and then
+	 * accepts a write, the daemon can go on failing reads indefinitely while
+	 * the flag still says "reachable" and the reopen never happens.
+	 * Measured: eleven EIO reads in the log with not one reopen attempt.
+	 *
+	 * A reopen costs a bus scan and rewrites nothing, and the only caller is
+	 * the failed-read path, so it is always appropriate there. */
 
 	/* Reopening scans the buses: never hold the lock the D-Bus calls want. */
 	g_mutex_unlock (&brightness->priv->ddc_lock);
@@ -1249,7 +1258,19 @@ gpm_brightness_ddc_get (GpmBrightness *brightness, guint *percentage)
 		return TRUE;
 	}
 
-	gpm_brightness_ddc_note_failure (brightness);
+	/* One failed round is enough to act on.  The channel this panel leaves
+	 * behind after being switched off accepts writes and refuses reads, so
+	 * waiting for eight failures only delays recovery by eight bus scans
+	 * while the user is already moving the slider.  A reopen plus a kick
+	 * costs about a second and changes nothing on screen.
+	 *
+	 * Called without ddc_lock held (every reader unlocks before it talks to
+	 * the bus), so the lock is taken here around the reopen and released
+	 * again - retry_open expects to be called with it held. */
+	g_mutex_lock (&brightness->priv->ddc_lock);
+	gpm_brightness_ddc_retry_open (brightness);
+	g_mutex_unlock (&brightness->priv->ddc_lock);
+
 	return FALSE;
 }
 
