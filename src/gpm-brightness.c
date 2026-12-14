@@ -944,10 +944,29 @@ gpm_brightness_ddc_kick (GpmBrightness *brightness)
 	if (target < 1)
 		target = 1;
 
+	/* Same conditional as the write path: ddca_set_non_table_vcp_value2()
+	 * only exists since libddcutil 2.2.6, and configure detects it.  Calling
+	 * it unconditionally broke the build against 2.2.1 with "undefined
+	 * reference to ddca_set_non_table_vcp_value2" (reported on the PR). */
+#ifdef HAVE_DDCUTIL_SET_VCP_VALUE2
 	rc = ddca_set_non_table_vcp_value2 (brightness->priv->ddc_handle,
 					    GPM_DDC_BRIGHTNESS_CODE,
 					    (target >> 8) & 0xff,
 					    target & 0xff);
+#else
+	ddca_enable_verify (FALSE);
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+	rc = ddca_set_non_table_vcp_value (brightness->priv->ddc_handle,
+					   GPM_DDC_BRIGHTNESS_CODE,
+					   (target >> 8) & 0xff,
+					   target & 0xff);
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
+#endif
 	g_debug ("DDC/CI: kick with %u%% -> rc=%d (%s)",
 		 brightness->priv->cache_percentage, rc, ddca_rc_name (rc));
 
@@ -1002,7 +1021,14 @@ gpm_brightness_ddc_lib_init (void)
 	if (!ddc_lib_inited) {
 		irc = ddca_init (NULL, DDCA_SYSLOG_ERROR, DDCA_INIT_OPTIONS_NONE);
 		g_debug ("libddcutil init: rc=%d (%s)", irc, ddca_rc_name (irc));
-		ddc_lib_inited = TRUE;
+
+		/* Only a successful init counts.  Marking the library ready
+		 * regardless cached a transient failure - an I2C subsystem that
+		 * was not up yet during startup - and then every later call
+		 * skipped ddca_init(), leaving the backend dead until the daemon
+		 * was restarted.  On failure the next open tries again. */
+		if (irc == DDCRC_OK)
+			ddc_lib_inited = TRUE;
 	}
 	g_mutex_unlock (&ddc_init_lock);
 }
@@ -1097,10 +1123,24 @@ gpm_brightness_ddc_info_list_drop (void)
 static gpointer
 gpm_brightness_ddc_warmup (gpointer data)
 {
+	DDCA_Display_Info_List *list;
+	guint                   count = 0;
+
 	gpm_brightness_ddc_lib_init ();
 
-	g_debug ("DDC/CI warm-up done (%u display(s))",
-		 gpm_brightness_ddc_info_list () != NULL ? ddc_info_cache->ct : 0);
+	/* Take the count while the list is still owned: info_list() releases
+	 * ddc_init_lock before it returns, so dereferencing the global cache
+	 * afterwards raced with a drop that could free it (and the reopen path
+	 * frees it on every failed read). */
+	list = gpm_brightness_ddc_info_list ();
+	if (list != NULL) {
+		g_mutex_lock (&ddc_init_lock);
+		if (ddc_info_cache != NULL)
+			count = ddc_info_cache->ct;
+		g_mutex_unlock (&ddc_init_lock);
+	}
+
+	g_debug ("DDC/CI warm-up done (%u display(s))", count);
 	return NULL;
 }
 
@@ -1200,7 +1240,16 @@ gpm_brightness_ddc_open (GpmBrightness *brightness)
 				guint max = ((guint) val.mh << 8) | val.ml;
 				guint cur = ((guint) val.sh << 8) | val.sl;
 
-				if (max > 0 && max <= 1000 && cur <= max) {
+				/* Do not let a corrupted reply lower the maximum the
+				 * loop above settled on by taking the largest sane
+				 * reading.  A wrong maximum silently rescales every
+				 * percentage for the rest of the session (measured: a
+				 * reply of max=33 for a 100 panel), so a reply whose
+				 * maximum disagrees with the known one is treated as
+				 * corruption and the next attempt is used. */
+				if (max > 0 && max <= 1000 && cur <= max &&
+				    (brightness->priv->ddc_max == 0 ||
+				     max == brightness->priv->ddc_max)) {
 					guint pct = (cur * 100 + max / 2) / max;
 
 					brightness->priv->cache_percentage = pct;
@@ -1795,16 +1844,22 @@ gpm_brightness_ddc_set (GpmBrightness *brightness, guint percentage)
 						  GPM_DDC_BRIGHTNESS_CODE,
 						  &back) == DDCRC_OK) {
 			guint max = brightness->priv->ddc_max;
-			guint cur = ((guint) back.mh << 8) | back.ml;
+			/* mh/ml is the maximum, sh/sl is the current value - the
+			 * same order gpm_brightness_ddc_get() uses.  Reading the
+			 * current value out of mh/ml here made this path store
+			 * ~100% no matter what the panel showed, set
+			 * cache_trusted, and then defend 100% against a monitor
+			 * sitting at 40 with a rewrite every two seconds. */
+			guint rmax = ((guint) back.mh << 8) | back.ml;
+			guint cur = ((guint) back.sh << 8) | back.sl;
 
-			if (max == 0)
-				max = 100;
-
-			if (cur > max) {
-				g_debug ("DDC read is nonsense (raw %u > max %u); "
-					 "keeping %u%%", cur, max, percentage);
+			if (rmax == 0 || rmax > 1000 || cur > rmax) {
+				g_debug ("DDC read is nonsense (cur %u, max %u); "
+					 "keeping %u%%", cur, rmax, percentage);
 				return FALSE;
 			}
+
+			max = rmax;
 
 			g_mutex_lock (&brightness->priv->ddc_lock);
 			brightness->priv->cache_percentage = (cur * 100 + max / 2) / max;
@@ -2175,6 +2230,12 @@ gpm_brightness_foreach_screen (GpmBrightness *brightness, GpmXRandROp op)
 			brightness->priv->shared_value = brightness->priv->cache_percentage;
 			return TRUE;
 		case ACTION_BACKLIGHT_SET:
+			/* 0% blanks the panel and is refused by the write path, so
+			 * queueing it only makes the worker retry forever while
+			 * the D-Bus call reports success. */
+			if (brightness->priv->shared_value < 1)
+				brightness->priv->shared_value = 1;
+
 			g_mutex_lock (&brightness->priv->ddc_lock);
 			brightness->priv->ddc_target = brightness->priv->shared_value;
 			brightness->priv->ddc_has_work = TRUE;
@@ -2195,6 +2256,13 @@ gpm_brightness_foreach_screen (GpmBrightness *brightness, GpmXRandROp op)
 				next = (op == ACTION_BACKLIGHT_INC)
 					? MIN ((gint) current + 10, 100)
 					: MAX ((gint) current - 10, 0);
+
+				/* 0% is refused by gpm_brightness_ddc_set() - the panel
+				 * blanks - so queueing it means the worker retries the
+				 * same impossible write forever while the D-Bus call
+				 * reports success.  Stop at 1%. */
+				if (next < 1 && brightness->priv->use_ddc)
+					next = 1;
 
 				brightness->priv->shared_value = (guint) next;
 				g_mutex_lock (&brightness->priv->ddc_lock);
@@ -2874,6 +2942,14 @@ gpm_brightness_backend_changed (GSettings *settings, const gchar *key,
 		g_cond_signal (&brightness->priv->ddc_cond);
 		g_mutex_unlock (&brightness->priv->ddc_lock);
 	}
+
+	/* Stop the worker even when the new backend is not DDC.  The flag was
+	 * cleared a few lines below, so gpm_brightness_start_ddc() - the only
+	 * place that used to call ddc_stop() - is never reached on a ddc ->
+	 * gamma or ddc -> kernel switch: the old thread kept its handle, kept
+	 * re-asserting the old percentage over I2C and fought the new backend,
+	 * and switching back later spawned a second worker whose flock failed. */
+	gpm_brightness_ddc_stop (brightness);
 #endif
 	if (brightness->priv->use_gamma)
 		gpm_brightness_gamma_apply (brightness, 1.0);

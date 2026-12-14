@@ -877,6 +877,25 @@ gpm_applet_show_preferences (GtkWidget *widget, GpmBrightnessApplet *applet)
 	GSettings *settings;
 	gchar *current;
 
+	/* Reached from two places with different signatures: the popup's button
+	 * passes the applet as user data, while the panel context menu goes
+	 * through a GtkActionEntry, which calls back with (action, user_data)
+	 * and supplies no applet - the second argument is NULL there, and
+	 * dereferencing it crashed the panel.  The action knows the widget it is
+	 * proxying, and that widget is the applet. */
+	if (applet == NULL) {
+		GSList *proxies = gtk_action_get_proxies (GTK_ACTION (widget));
+
+		if (proxies == NULL ||
+		    !GPM_IS_BRIGHTNESS_APPLET (proxies->data))
+			return;
+
+		applet = GPM_BRIGHTNESS_APPLET (proxies->data);
+	}
+
+	if (!GPM_IS_BRIGHTNESS_APPLET (applet))
+		return;
+
 	/* The fullscreen barrier behind the popup swallows every click while it is
 	 * mapped, including clicks on this dialog.  Tear the popup down first. */
 	if (applet->popup != NULL)
