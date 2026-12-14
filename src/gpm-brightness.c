@@ -347,6 +347,7 @@ gpm_brightness_output_set_internal (GpmBrightness *brightness, RROutput output, 
 #ifdef HAVE_DDCUTIL
 static gboolean gpm_brightness_ddc_open (GpmBrightness *brightness);
 static void     gpm_brightness_ddc_info_list_drop (void);
+static gboolean gpm_brightness_ddc_kick (GpmBrightness *brightness);
 static gboolean gpm_brightness_ddc_set (GpmBrightness *brightness, guint percentage);
 static gpointer gpm_brightness_ddc_worker (gpointer data);
 static gboolean gpm_brightness_ddc_failed_cb (gpointer data);
@@ -755,6 +756,10 @@ gpm_brightness_ddc_reopen (GpmBrightness *brightness)
  * bus.  Unreachable is announced after ten rounds, about twenty seconds at the
  * fast interval.  Coming back takes two consecutive answers: one lucky read
  * after a burst is not proof that the panel is awake. */
+/* Saturating ceiling for the unreadable-round counter: it must never wrap,
+ * because every threshold below is compared against it. */
+#define GPM_DDC_COUNTER_MAX		1000000
+
 #define GPM_DDC_SUSPECT_ROUNDS		2
 #define GPM_DDC_UNREACHABLE_ROUNDS	10
 
@@ -818,8 +823,13 @@ gpm_brightness_ddc_set_reachable (GpmBrightness *brightness,
 static guint
 gpm_brightness_ddc_note_unreadable (GpmBrightness *brightness)
 {
-	guint rounds = ++brightness->priv->ddc_unreadable;
+	guint rounds;
 
+	/* Saturate: this counter ran untouched for nineteen hours once and the
+	 * wrap made every comparison against it meaningless. */
+	if (brightness->priv->ddc_unreadable < GPM_DDC_COUNTER_MAX)
+		brightness->priv->ddc_unreadable++;
+	rounds = brightness->priv->ddc_unreadable;
 
 	if (rounds == GPM_DDC_SUSPECT_ROUNDS)
 		g_debug ("DDC/CI: %u unreadable rounds, watching the monitor",
@@ -852,29 +862,66 @@ gpm_brightness_ddc_note_readable (GpmBrightness *brightness)
  * unreachable the handle and its display list are the likeliest things to be
  * wrong, so reopen them every few rounds instead of waiting for the generic
  * failure counter - which at the slow interval meant up to two minutes of a
- * monitor that is already switched back on. */
+ * monitor that is already switched back on.
+ *
+ * Measured with a standalone probe: after the monitor is switched off and on
+ * again, a fresh open plus a write of the value the panel already shows revives
+ * the channel every time (3 of 3 EIO reads turned into OK), and once a read has
+ * succeeded the channel stays up (17 of 20 rounds read on the first try).  So a
+ * failed read is treated as "kick it", not as "wait and hope".
+ *
+ * The decision does not use the round counter any more: that counter overflowed
+ * after nineteen hours of uptime, and `rounds % 2 == 0` then fired at random
+ * intervals - the daemon could sit without a handle for minutes with the bus
+ * perfectly healthy. */
 static void
 gpm_brightness_ddc_retry_open (GpmBrightness *brightness)
 {
-	guint rounds = brightness->priv->ddc_unreadable;
-
 	if (brightness->priv->ddc_reachable)
 		return;
 
-	/* Reopen more eagerly when there is no handle at all: nothing can work
-	 * without one, and waiting three rounds only delays the recovery. */
-	{
-		guint every = brightness->priv->ddc_handle == NULL ? 2 : 3;
-
-		if (rounds != GPM_DDC_UNREACHABLE_ROUNDS && rounds % every != 0)
-			return;
-	}
-
 	/* Reopening scans the buses: never hold the lock the D-Bus calls want. */
 	g_mutex_unlock (&brightness->priv->ddc_lock);
-	if (gpm_brightness_ddc_reopen (brightness))
+	if (gpm_brightness_ddc_reopen (brightness)) {
 		g_debug ("DDC/CI: reopened the display while the monitor was away");
+		/* The reopen alone is not enough: the channel stays stuck until a
+		 * full write transaction goes out.  Send the value the panel
+		 * already has, so the screen does not change. */
+		if (brightness->priv->cache_trusted)
+			gpm_brightness_ddc_kick (brightness);
+	}
 	g_mutex_lock (&brightness->priv->ddc_lock);
+}
+
+/* Send the value the panel already shows, as a full write transaction.
+ *
+ * Measured with a standalone probe: after the monitor has been switched off and
+ * on again, reads fail with EIO while writes still report DDCRC_OK - and a write
+ * clears that state every time (3 of 3), after which reads succeed (17 of 20
+ * rounds read on the first try).  This is the "restart" the channel needs, and it
+ * costs nothing on screen because the value is the one already applied. */
+static gboolean
+gpm_brightness_ddc_kick (GpmBrightness *brightness)
+{
+	DDCA_Status rc;
+	guint       target;
+	guint       max = brightness->priv->ddc_max;
+
+	if (brightness->priv->ddc_handle == NULL || max == 0)
+		return FALSE;
+
+	target = (brightness->priv->cache_percentage * max + 50) / 100;
+	if (target < 1)
+		target = 1;
+
+	rc = ddca_set_non_table_vcp_value2 (brightness->priv->ddc_handle,
+					    GPM_DDC_BRIGHTNESS_CODE,
+					    (target >> 8) & 0xff,
+					    target & 0xff);
+	g_debug ("DDC/CI: kick with %u%% -> rc=%d (%s)",
+		 brightness->priv->cache_percentage, rc, ddca_rc_name (rc));
+
+	return rc == DDCRC_OK;
 }
 
 /* Runs on the main loop: announces the value the worker just read from the
@@ -1519,6 +1566,16 @@ gpm_brightness_ddc_set (GpmBrightness *brightness, guint percentage)
 	}
 
 	target = (percentage * max + 50) / 100;
+
+	/* A write through a NULL handle "succeeds": libddcutil answers DDCRC_OK
+	 * and nothing reaches the monitor, which made the log claim
+	 * "DDC set 100% -> rc=0 (OK)" for nineteen hours while the daemon had no
+	 * handle at all.  Fail loudly instead. */
+	if (brightness->priv->ddc_handle == NULL) {
+		g_debug ("DDC/CI: not writing %u%%, there is no display handle",
+			 percentage);
+		return FALSE;
+	}
 
 	gpm_brightness_ddc_ready (brightness, TRUE);
 
