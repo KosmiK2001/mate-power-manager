@@ -715,10 +715,31 @@ gpm_brightness_ddc_reopen (GpmBrightness *brightness)
 		brightness->priv->ddc_handle = NULL;
 	}
 
-	/* The handle is not the only thing that goes stale: the display list it
-	 * was opened from can outlive the monitor it described, and reopening
-	 * from that list keeps producing a handle that reads nothing. */
+	/* Drop our cached list first: ddca_redetect_displays() releases every
+	 * display ref, and our list holds refs - freeing it afterwards would
+	 * touch released memory. */
 	gpm_brightness_ddc_info_list_drop ();
+
+	/* The handle is not the only thing that goes stale: libddcutil keeps its
+	 * own detected-display cache, and that cache is what will not recover.
+	 * Measured after a monitor power cycle:
+	 *
+	 *     DDC display list: rc=0 (OK), 0 display(s)
+	 *
+	 * repeated every three seconds for as long as the monitor was away -
+	 * rc OK and an empty list, because the library answered from its cache
+	 * instead of scanning the bus again.  Dropping only our list is not
+	 * enough; the library has to forget its own.
+	 *
+	 * ddca_redetect_displays() closes every open display and invalidates
+	 * all existing refs and handles, which is why the handle is closed and
+	 * the list dropped before it, and why this runs on the reopen path
+	 * only. */
+	{
+		DDCA_Status rrc = ddca_redetect_displays ();
+
+		g_debug ("DDC/CI: redetect rc=%d (%s)", rrc, ddca_rc_name (rrc));
+	}
 
 	return gpm_brightness_ddc_open (brightness);
 }
@@ -1032,6 +1053,14 @@ gpm_brightness_ddc_info_list (void)
 				ddc_info_cache = NULL;
 			}
 			g_mutex_unlock (&ddc_init_lock);
+
+			/* A monitor that is switched off must not be hammered:
+			 * a bus rescan every three seconds for minutes is wasted
+			 * work and can upset the driver.  Two seconds is short
+			 * enough that the slider works as soon as the monitor is
+			 * back. */
+			g_usleep (2 * G_USEC_PER_SEC);
+
 			return NULL;
 		}
 	}
