@@ -1013,8 +1013,28 @@ gpm_brightness_ddc_info_list (void)
 			g_usleep (20 * 1000);
 		}
 
-	if (ddc_info_cache == NULL)
-		ddca_get_display_info_list2 (TRUE, &ddc_info_cache);
+	if (ddc_info_cache == NULL) {
+		DDCA_Status lrc = ddca_get_display_info_list2 (TRUE, &ddc_info_cache);
+
+		/* This return code was the invisible part of the whole failure: when
+		 * it fails the cache stays NULL, the open loop prints no
+		 * "open attempt" line at all, and the daemon looks like it is
+		 * spinning without trying.  Log the code and the count so the next
+		 * log tells the truth. */
+		g_debug ("DDC display list: rc=%d (%s), %u display(s)",
+			 lrc, ddca_rc_name (lrc),
+			 ddc_info_cache != NULL ? ddc_info_cache->ct : 0);
+
+		if (lrc != DDCRC_OK || ddc_info_cache == NULL ||
+		    ddc_info_cache->ct == 0) {
+			if (ddc_info_cache != NULL) {
+				ddca_free_display_info_list (ddc_info_cache);
+				ddc_info_cache = NULL;
+			}
+			g_mutex_unlock (&ddc_init_lock);
+			return NULL;
+		}
+	}
 	list = ddc_info_cache;
 	g_mutex_unlock (&ddc_init_lock);
 
@@ -1079,6 +1099,12 @@ gpm_brightness_ddc_open (GpmBrightness *brightness)
 	 * list. */
 	for (gint attempt = 0; attempt < GPM_DDC_OPEN_RETRIES && !opened; attempt++) {
 		list = gpm_brightness_ddc_info_list ();
+
+		if (list == NULL) {
+			/* No list means no display to open, and without this line
+			 * the loop looked like it was doing nothing at all. */
+			g_debug ("DDC open attempt %d: no display list", attempt);
+		}
 
 		if (list != NULL) {
 			for (guint i = 0; i < list->ct && !opened; i++) {
@@ -1585,10 +1611,22 @@ gpm_brightness_ddc_worker (gpointer data)
 			 * showing another input, asleep, or the handle went
 			 * stale.  Keep the value pending and retry, so the
 			 * brightness comes back by itself when the display
-			 * returns instead of leaving the slider dead. */
+			 * returns instead of leaving the slider dead.
+			 *
+			 * Reopen here as well.  Without this the daemon sat in
+			 * this very loop for as long as the monitor was away -
+			 * measured, "not writing 100%, there is no display
+			 * handle" and "write failed; retrying in 3 s" every
+			 * three seconds for half an hour, with not one attempt
+			 * to open a display, because only the READ path ever
+			 * reopened.  A failed write is just as good evidence
+			 * that the handle is gone. */
 			brightness->priv->ddc_target = target;
 			brightness->priv->ddc_has_work = TRUE;
 			retry = TRUE;
+
+			g_debug ("DDC/CI: write failed, reopening the display");
+			gpm_brightness_ddc_retry_open (brightness);
 		}
 
 		if (brightness->priv->ddc_stop)
