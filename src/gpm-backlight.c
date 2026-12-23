@@ -70,6 +70,11 @@ struct GpmBacklightPrivate
 	GTimer			*idle_timer;
 	guint			 idle_dim_timeout;
 	guint			 master_percentage;
+	/* The hardware value our last write produced.  The daemon's own write
+	 * comes back as a GpmBrightness::brightness-changed report; that is an
+	 * echo, not a user change, and must not be adopted as the new master. */
+	guint			 own_hw_percentage;
+	gboolean		 own_hw_valid;
 };
 
 enum {
@@ -97,6 +102,52 @@ gpm_backlight_error_quark (void)
 	if (!quark)
 		quark = g_quark_from_static_string ("gpm_backlight_error");
 	return quark;
+}
+
+static void brightness_changed_cb (GpmBrightness *brightness,
+				   guint percentage,
+				   GpmBacklight *backlight);
+
+/**
+ * gpm_backlight_brightness_write:
+ *
+ * Writes the hardware on behalf of the daemon (policy, idle dim, D-Bus
+ * request) and remembers the value the write actually produced.
+ *
+ * GpmBrightness::brightness-changed is emitted from inside the write (and
+ * again later from the RandR property notify), and brightness_changed_cb()
+ * takes that report for a user change: it stores it as master_percentage.
+ * With the policy that is a ratchet - master is scaled by the battery
+ * reduction (50% by default) and the idle dim (30%), so adopting the dimmed
+ * hardware value as the master makes each idle cycle dim from the already
+ * dimmed level (100 -> 15 -> 8 -> 1 in about a minute on a laptop on
+ * battery), and undimming cannot bring it back.  Keep our own echo out of
+ * that path: block the handler for the synchronous report and remember the
+ * read-back so the later RandR report is recognised as ours too.
+ **/
+static gboolean
+gpm_backlight_brightness_write (GpmBacklight *backlight, guint percentage, gboolean *hw_changed)
+{
+	gboolean ret;
+
+	g_signal_handlers_block_by_func (backlight->priv->brightness,
+					 brightness_changed_cb, backlight);
+	ret = gpm_brightness_set (backlight->priv->brightness, percentage, hw_changed);
+	g_signal_handlers_unblock_by_func (backlight->priv->brightness,
+					   brightness_changed_cb, backlight);
+
+	if (ret) {
+		guint hw = percentage;
+
+		if (gpm_brightness_get (backlight->priv->brightness, &hw)) {
+			backlight->priv->own_hw_percentage = hw;
+			backlight->priv->own_hw_valid = TRUE;
+		} else {
+			backlight->priv->own_hw_valid = FALSE;
+		}
+	}
+
+	return ret;
 }
 
 /**
@@ -155,7 +206,7 @@ gpm_backlight_set_brightness (GpmBacklight *backlight, guint percentage, GError 
 	backlight->priv->master_percentage = percentage;
 
 	/* sets the current policy brightness */
-	ret = gpm_brightness_set (backlight->priv->brightness, percentage, &hw_changed);
+	ret = gpm_backlight_brightness_write (backlight, percentage, &hw_changed);
 	if (!ret) {
 		g_set_error_literal (error, gpm_backlight_error_quark (),
 				      GPM_BACKLIGHT_ERROR_GENERAL,
@@ -362,7 +413,7 @@ gpm_backlight_brightness_evaluate_and_set (GpmBacklight *backlight, gboolean int
 		gpm_backlight_dialog_show (backlight);
 	}
 
-	ret = gpm_brightness_set (backlight->priv->brightness, value, &hw_changed);
+	ret = gpm_backlight_brightness_write (backlight, value, &hw_changed);
 	/* we emit a signal for the brightness applet */
 	if (ret && hw_changed) {
 		g_debug ("emitting brightness-changed : %u", value);
@@ -679,6 +730,19 @@ idle_changed_cb (GpmIdle *idle, GpmIdleMode mode, GpmBacklight *backlight)
 static void
 brightness_changed_cb (GpmBrightness *brightness, guint percentage, GpmBacklight *backlight)
 {
+	if (backlight->priv->own_hw_valid &&
+	    percentage == backlight->priv->own_hw_percentage) {
+		/* Our own write, read back (the kernel backlight keeps the
+		 * quantised value, DDC answers from the cache): tell the applet
+		 * what the hardware has, but leave the master alone. */
+		g_debug ("emitting brightness-changed : %u (own write)", percentage);
+		g_signal_emit (backlight, signals [BRIGHTNESS_CHANGED], 0, percentage);
+		return;
+	}
+
+	/* a real change from outside (another tool, the monitor's own buttons) */
+	backlight->priv->own_hw_valid = FALSE;
+
 	/* save the new percentage */
 	backlight->priv->master_percentage = percentage;
 
