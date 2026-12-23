@@ -118,6 +118,9 @@ struct GpmBrightnessPrivate
 	/* Set only when libddcutil is available, but kept outside the #ifdef: the
 	 * backend selection and the set() path consult it either way. */
 	gboolean		 use_ddc;	/* real monitor brightness through DDC/CI */
+	/* Outside the #ifdef like use_ddc: the property and the applet's
+	 * MonitorReachable read it with or without libddcutil. */
+	gboolean		 ddc_reachable;   /* what D-Bus tells the applet */
 #ifdef HAVE_DDCUTIL
 	DDCA_Display_Handle	 ddc_handle;
 	guint			 ddc_max;	/* VCP 0x10 maximum, read once */
@@ -128,7 +131,6 @@ struct GpmBrightnessPrivate
 	guint			 ddc_mismatch_streak; /* writes that did not reach the panel */
 	guint			 ddc_read_fail_streak; /* unreadable rounds, see the loop */
 	guint			 ddc_unreadable;  /* consecutive rounds with no value */
-	gboolean		 ddc_reachable;   /* what D-Bus tells the applet */
 	gint64			 ddc_last_write_us; /* monotonic, to spot a long idle */
 	GMutex			 ddc_lock;
 	GCond			 ddc_cond;
@@ -2979,6 +2981,7 @@ gpm_brightness_backend_changed (GSettings *settings, const gchar *key,
  * until the 25 s timeout - measured with gdb, both threads inside libdbus, and
  * the daemon answering no D-Bus method for the whole window.  After the main
  * loop is up there is nothing left to collide with. */
+#ifdef HAVE_DDCUTIL
 static gboolean
 ddc_warmup_idle_cb (gpointer data)
 {
@@ -2990,6 +2993,7 @@ ddc_warmup_idle_cb (gpointer data)
 	g_thread_unref (warm);
 	return G_SOURCE_REMOVE;
 }
+#endif
 
 static void
 gpm_brightness_init (GpmBrightness *brightness)
@@ -2998,6 +3002,7 @@ gpm_brightness_init (GpmBrightness *brightness)
 
 	brightness->priv->cache_trusted = FALSE;
 	brightness->priv->has_changed_events = FALSE;
+	brightness->priv->ddc_reachable = TRUE;
 	brightness->priv->cache_percentage = 0;
 	brightness->priv->hw_changed = FALSE;
 	brightness->priv->extension_levels = -1;
